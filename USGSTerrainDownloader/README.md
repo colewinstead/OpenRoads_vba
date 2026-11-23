@@ -12,7 +12,7 @@ has now been assembled, compiled and saved in ORD 26.00.00.154. The included
 `USGSTerrainDownloader.mvba` is a **test build**. A native 2D self-check passed
 form initialization, explicit-confirmation defaults, GCS name display, in-memory
 shape vertices, programmatic boundary acceptance and unchanged DGN IDs/settings.
-The Windows suite now passes **56 tests**, including five standalone-launcher
+The Windows suite now passes **58 tests**, including five standalone-launcher
 tests. An actual ORD bridge test started the EXE and Python and read Python's
 expected invalid-schema response. A live search through the ORD dialog then
 completed and displayed **2 one-metre DEM candidates** for the user's test shape.
@@ -148,6 +148,17 @@ from horizontal units, filenames, the DGN's vertical datum or the dataset label.
 Detected fields are protected. Changing the selection clears stale declarations;
 missing, unsupported or conflicting metadata leaves editable fields for manual
 verification. Source metadata is cross-checked against embedded raster tags later.
+
+The Davidson County tile `USGS_1M_16_x51y400_TN_DavidsonCounty_D22.tif`
+contains metre elevations but has an erroneous US-survey-foot band tag. The worker
+recognizes only its verified SHA-256 fingerprint, retains the confirmed metre/NAVD88
+interpretation, and records the original tag, checksum and correction evidence in
+`report.json.processing.sources[].band_unit_correction`. The original is unchanged;
+output elevations are converted normally. Other files with conflicting units still
+stop with the units and filename in the diagnostic. See the
+[verification evidence](TEST_PLAN.md#verified-davidson-county-band-unit-correction-2026-11-23).
+This worker-only fix takes effect on the next **Download / Process** run; no MVBA
+rebuild or source/output-unit changes are required.
 
 The standalone EXE launches Python in a dedicated child environment. ORD's
 environment, ProjectWise/workspace settings, VBA autoload configuration and

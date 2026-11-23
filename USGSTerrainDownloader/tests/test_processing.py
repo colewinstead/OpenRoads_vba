@@ -1,8 +1,10 @@
+import hashlib
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'python'))
 from crs_utils import prepare_boundary
 from terrain_processor import process_dem, inspect_raster
@@ -177,6 +179,37 @@ class ProcessingTests(unittest.TestCase):
         for kwargs,confirmation in (({'crs':None},self.confirm),({'unit':'us-ft'},self.confirm),({},None)):
             path=self.raster('invalid.tif',**kwargs)
             with self.assertRaises((ValueError,TypeError)): inspect_raster(path,confirmation)
+
+    def test_verified_band_unit_correction_scales_z_and_preserves_original(self):
+        source=self.raster(unit='US survey foot')
+        original=source.read_bytes()
+        digest=hashlib.sha256(original).hexdigest()
+        correction={'embedded_unit':'us-ft','unit':'m','vertical_crs':'EPSG:5703',
+                    'evidence':'Synthetic verified metadata correction; not real survey data.'}
+        with patch('terrain_processor.VERIFIED_BAND_UNIT_CORRECTIONS',{digest:correction},create=True):
+            report=self.process([source])
+        ds=gdal.Open(report['output'])
+        value=ds.ReadAsArray()[0,0]; ds.Close()
+        self.assertEqual(value,np.float32(100*3937/1200))
+        self.assertAlmostEqual(report['elevation_multiplier'],3937/1200,places=14)
+        info=report['sources'][0]
+        self.assertEqual(info['band_unit'],'US survey foot')
+        self.assertEqual(info['band_unit_correction'],dict(correction,sha256=digest))
+        self.assertEqual(source.read_bytes(),original)
+
+    def test_band_unit_correction_requires_exact_bytes_units_and_datum(self):
+        source=self.raster(unit='us-ft')
+        digest=hashlib.sha256(source.read_bytes()).hexdigest()
+        correction={'embedded_unit':'us-ft','unit':'m','vertical_crs':'EPSG:5703','evidence':'Verified fixture.'}
+        cases=[{'0'*64:correction},
+               {digest:dict(correction,embedded_unit='ft')},
+               {digest:dict(correction,unit='ft')},
+               {digest:dict(correction,vertical_crs='EPSG:5714')}]
+        for corrections in cases:
+            with self.subTest(corrections=corrections), \
+                 patch('terrain_processor.VERIFIED_BAND_UNIT_CORRECTIONS',corrections,create=True):
+                with self.assertRaisesRegex(ValueError,'Source elevation unit.*embedded band unit'):
+                    inspect_raster(source,self.confirm)
 
     def test_vertical_datum_mixing_rejected(self):
         a=self.raster(); b=self.raster('b.tif',x=300020)

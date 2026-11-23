@@ -1,5 +1,53 @@
 # Repeatable test plan and evidence record
 
+## Verified Davidson County band-unit correction (2026-11-23)
+
+The failed request for source `63daa1c3d34e9fa19a97d71e` confirmed metre/NAVD88
+source elevations and US-survey-foot output. Its TIFF band instead declared
+`US survey foot`; the original worker correctly stopped at that contradiction.
+The [exact tile XML](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/TN_DavidsonCounty_D22/metadata/USGS_1M_16_x51y400_TN_DavidsonCounty_D22.xml)
+declares metre/NAVD88 elevations. Independently queried
+[USGS EPQS](https://epqs.nationalmap.gov/v1/json?x=-86.787&y=36.1165&units=Meters&wkid=4326&includeDate=True)
+returned the following metre elevations (raster ID 33216, 1-m resolution):
+
+| Longitude | Latitude | TIFF nearest-cell raw value | EPQS metres | Difference, raw minus EPQS (m) |
+| --- | --- | --- | --- | --- |
+| -86.787 | 36.1165 | 155.422134399 | 155.446533203 | -0.024398804 |
+| -86.785 | 36.1158 | 161.756652832 | 161.725555420 | 0.031097412 |
+| -86.78634988621477 | 36.116103615560405 | 162.145401001 | 162.121597290 | 0.023803711 |
+
+These comparisons distinguish metres from feet; they are not survey-control or
+accuracy validation. Treating the raw values as US survey feet would instead give
+47.37–49.42 m. The contractor's original-delivery reports describe feet, but their
+State Plane/2-foot deliverables are distinct from this UTM/1-m standard DEM.
+
+The correction is restricted to SHA-256
+`2a9552f6dddff8d338e2c503fb1d6ec93f6ac9ce93d5d74fea12fb8e77aff488`,
+the observed embedded unit, the confirmed source unit and the verified vertical
+datum. Different bytes, units or datum cannot use it. No generic override was
+added. Original band metadata and correction evidence remain in the output report;
+source files are opened read-only.
+
+Before the fix, the synthetic regression and actual cached TIFF both raised
+`Source elevation unit contradicts its embedded band unit.` Afterward, all **58
+offline tests passed with no skips** using Windows OSGeo4W Python 3.12 / GDAL
+3.11.3. New tests verify the checksum/unit/datum restrictions, numeric conversion,
+audit record and byte-for-byte preservation of the original fixture. GIS tests
+required execution outside the filesystem sandbox to access temporary TIFF files.
+
+The original request was replayed without downloads, with output under ignored
+`.runs/recovered-terrain-20261123/`: **dem_complete**, 61,514 valid boundary cells,
+zero NoData gaps, Float32 TIFF elevations 493.847076–532.562195 US survey feet,
+and LandXML with 63,818 points / 125,330 faces / zero missing area. Its report
+records the correction. The source SHA-256 was unchanged after processing. Its
+5-MiB multipart MD5 also matched the published S3 ETag
+`a2962d8e54cfd6ead0fd8a1d911b6277-67`, excluding a local-cache discrepancy.
+Five independently bilinearly interpolated source samples, multiplied by
+`3937/1200`, agreed with output to within 0.00002312 US survey feet (Float32
+rounding). Evidence is saved beside the recovered output in
+`independent-verification.json`. Native ORD import and project-control checks
+remain unperformed.
+
 ## Readable run-folder names (2026-11-03)
 
 New search and processing jobs use `search-YYYY-MM-DD_HH-MM-SS` and

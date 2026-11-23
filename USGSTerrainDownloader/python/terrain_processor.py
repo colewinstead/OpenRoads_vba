@@ -1,4 +1,5 @@
 """Auditable DEM processing. Horizontal PROJ pipeline never transforms Z."""
+import hashlib
 import json
 from contextlib import suppress
 import math
@@ -9,6 +10,18 @@ from pyproj import CRS
 from pyproj.exceptions import ProjError
 from pyproj.crs import CompoundCRS
 from crs_utils import UNIT_METERS, horizontal_crs, linear_factor, require, transformer
+
+
+# Exact-file erratum, verified against tile XML and USGS EPQS; see TEST_PLAN.md.
+VERIFIED_BAND_UNIT_CORRECTIONS = {
+    "2a9552f6dddff8d338e2c503fb1d6ec93f6ac9ce93d5d74fea12fb8e77aff488": {
+        "embedded_unit": "us-ft", "unit": "m", "vertical_crs": "EPSG:5703",
+        "evidence": "USGS_1M_16_x51y400_TN_DavidsonCounty_D22 has metre samples with an erroneous US survey foot band tag. "
+                    "Tile XML declares metres/NAVD88; three EPQS metre comparisons on 2026-11-23 differ by <= 0.032 m. "
+                    "https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/TN_DavidsonCounty_D22/metadata/"
+                    "USGS_1M_16_x51y400_TN_DavidsonCounty_D22.xml"
+    }
+}
 
 
 def gis():
@@ -75,8 +88,16 @@ def inspect_raster(path, confirmation):
     require(not gdal.DataTypeIsComplex(band.DataType), "Complex-valued DEM is unsupported.")
     datum = vertical_contract(confirmation)
     embedded_unit = unit_name(band.GetUnitType())
-    if embedded_unit:
-        require(embedded_unit == confirmation["unit"], "Source elevation unit contradicts its embedded band unit.")
+    correction = None
+    if embedded_unit and embedded_unit != confirmation["unit"]:
+        with Path(path).open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        known = VERIFIED_BAND_UNIT_CORRECTIONS.get(digest)
+        require(known and known["embedded_unit"] == embedded_unit and known["unit"] == confirmation["unit"]
+                and CRS.from_user_input(known["vertical_crs"]).datum == datum.datum,
+                f"Source elevation unit {confirmation['unit']!r} contradicts its embedded band unit "
+                f"{band.GetUnitType()!r}: {Path(path).name}. Verify source-specific metadata; changing output units will not resolve this conflict.")
+        correction = dict(known, sha256=digest)
     for part in declared.sub_crs_list:
         if part.is_vertical:
             require(part.datum == datum.datum, "Source vertical datum contradicts confirmed vertical datum.")
@@ -91,6 +112,8 @@ def inspect_raster(path, confirmation):
             "band_type": gdal.GetDataTypeName(band.DataType),
             "nodata": str(band.GetNoDataValue()), "band_unit": band.GetUnitType(),
             "vertical_confirmation": confirmation, "dataset_metadata": ds.GetMetadata()}
+    if correction:
+        info["band_unit_correction"] = correction
     ds = None
     return info, hcrs, datum
 
@@ -134,6 +157,8 @@ def process_dem(paths, products, config, boundary, folder, check=lambda: None, p
         check()
         info, crs, datum = inspect_raster(path, confirmation)
         infos.append(info); crss.append(crs); datums.append(datum)
+        if info.get("band_unit_correction"):
+            progress("Processing: verified source band-unit metadata correction; see report.json.")
     require(all(d.datum == datums[0].datum for d in datums),
             "Mixed vertical datums: no validated vertical transformation is implemented.")
     overlaps = compatible_tiles(infos, crss, confirmations, config.get("overlap_order_confirmed") is True)
