@@ -5,23 +5,13 @@ from contextlib import suppress
 import math
 import subprocess
 from pathlib import Path
+from urllib.parse import urlencode, urlparse
 
 from pyproj import CRS
 from pyproj.exceptions import ProjError
 from pyproj.crs import CompoundCRS
 from crs_utils import UNIT_METERS, horizontal_crs, linear_factor, require, transformer
-
-
-# Exact-file erratum, verified against tile XML and USGS EPQS; see TEST_PLAN.md.
-VERIFIED_BAND_UNIT_CORRECTIONS = {
-    "2a9552f6dddff8d338e2c503fb1d6ec93f6ac9ce93d5d74fea12fb8e77aff488": {
-        "embedded_unit": "us-ft", "unit": "m", "vertical_crs": "EPSG:5703",
-        "evidence": "USGS_1M_16_x51y400_TN_DavidsonCounty_D22 has metre samples with an erroneous US survey foot band tag. "
-                    "Tile XML declares metres/NAVD88; three EPQS metre comparisons on 2026-11-23 differ by <= 0.032 m. "
-                    "https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/TN_DavidsonCounty_D22/metadata/"
-                    "USGS_1M_16_x51y400_TN_DavidsonCounty_D22.xml"
-    }
-}
+from usgs_client import open_https
 
 
 def gis():
@@ -74,7 +64,72 @@ def output_vertical(datum, unit):
     return CRS.from_json_dict(obj)
 
 
-def inspect_raster(path, confirmation):
+def verify_usgs_band_unit(ds, product, confirmation, check, progress):
+    """Resolve a band-tag conflict only with explicit metadata and independent elevation samples."""
+    product = product or {}
+    detected = product.get("vertical_confirmation") or {}
+    source_url = urlparse(product.get("url", ""))
+    gt = ds.GetGeoTransform()
+    if (product.get("kind") not in ("dem1m", "dem13") or source_url.scheme != "https"
+            or source_url.netloc != "prd-tnm.s3.amazonaws.com"
+            or not source_url.path.startswith("/StagedProducts/Elevation/")
+            or Path(source_url.path).suffix.lower() not in (".tif", ".tiff")
+            or detected.get("unit") != confirmation["unit"] or not detected.get("crs")
+            or vertical_contract(detected).datum != vertical_contract(confirmation).datum
+            or vertical_contract(confirmation).datum != CRS.from_epsg(5703).datum
+            or not (gt[1] > 0 and gt[5] < 0 and gt[2] == gt[4] == 0)):
+        return None
+    band = ds.GetRasterBand(1)
+    embedded_unit = unit_name(band.GetUnitType())
+    confirmed_factor, embedded_factor = UNIT_METERS[confirmation["unit"]], UNIT_METERS[embedded_unit]
+    nodata = band.GetNoDataValue()
+    positions = dict.fromkeys((int(ds.RasterXSize*fx), int(ds.RasterYSize*fy))
+                              for fy in (0.25, 0.5, 0.75) for fx in (0.25, 0.5, 0.75))
+    candidates = []
+    for col, row in positions:
+        check()
+        value = float(band.ReadAsArray(col, row, 1, 1).item())
+        if math.isfinite(value) and value != nodata and abs(value * (confirmed_factor-embedded_factor)) >= 1:
+            candidates.append((col, row, value))
+        if len(candidates) == 3:
+            break
+    require(len(candidates) == 3, "Cannot independently distinguish the conflicting units: need three valid DEM samples with at least 1 m separation between unit interpretations.")
+    to_lonlat = transformer(CRS.from_wkt(ds.GetProjection()).to_2d(), 4326)
+    samples = []
+    for col, row, value in candidates:
+        check()
+        progress(f"Verifying conflicting source units with USGS EPQS: sample {len(samples)+1}/3")
+        lon, lat = to_lonlat.transform(gt[0]+(col+0.5)*gt[1], gt[3]+(row+0.5)*gt[5], errcheck=True)
+        url = "https://epqs.nationalmap.gov/v1/json?" + urlencode({
+            "x": lon, "y": lat, "units": "Meters", "wkid": 4326, "includeDate": "True"})
+        try:
+            with open_https(url) as response:
+                raw = response.read(65537)
+            require(len(raw) <= 65536, "USGS EPQS response exceeds 64 KiB.")
+            reference = json.loads(raw)
+            elevation, resolution = float(reference["value"]), float(reference["resolution"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"Cannot verify conflicting source units with USGS EPQS. Check network/service availability and retry. {exc}") from exc
+        check()
+        # Unit identification only: <= 1 m and <= 1% of the separation between interpretations.
+        confirmed_m = value * confirmed_factor
+        tolerance = min(1.0, abs(confirmed_m - value * embedded_factor) / 100)
+        require(math.isfinite(elevation) and math.isfinite(resolution) and resolution > 0
+                and abs(confirmed_m-elevation) <= tolerance,
+                "USGS EPQS did not independently confirm the metadata elevation unit for this conflicting DEM; output not released.")
+        samples.append({"longitude": lon, "latitude": lat, "source_value": value,
+                        "confirmed_value_m": confirmed_m,
+                        "reference_m": elevation, "difference_m": confirmed_m-elevation,
+                        "allowed_difference_m": tolerance, "reference_resolution_m": resolution,
+                        "reference_raster_id": reference.get("rasterId"), "reference_url": url})
+    return {"embedded_unit": embedded_unit, "unit": confirmation["unit"], "vertical_crs": confirmation["crs"],
+            "evidence": "Explicit USGS product metadata and three EPQS comparisons independently confirm "
+                        "the source elevation unit despite the conflicting band tag. "
+                        + detected.get("evidence", ""),
+            "reference_samples": samples}
+
+
+def inspect_raster(path, confirmation, product=None, check=lambda: None, progress=lambda message: None):
     gdal, _, _, _ = gis()
     ds = gdal.Open(str(path), gdal.GA_ReadOnly)
     require(ds is not None and ds.RasterCount == 1, "DEM must be a readable, single-band raster.")
@@ -90,14 +145,13 @@ def inspect_raster(path, confirmation):
     embedded_unit = unit_name(band.GetUnitType())
     correction = None
     if embedded_unit and embedded_unit != confirmation["unit"]:
-        with Path(path).open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        known = VERIFIED_BAND_UNIT_CORRECTIONS.get(digest)
-        require(known and known["embedded_unit"] == embedded_unit and known["unit"] == confirmation["unit"]
-                and CRS.from_user_input(known["vertical_crs"]).datum == datum.datum,
+        correction = verify_usgs_band_unit(ds, product, confirmation, check, progress)
+        require(correction,
                 f"Source elevation unit {confirmation['unit']!r} contradicts its embedded band unit "
                 f"{band.GetUnitType()!r}: {Path(path).name}. Verify source-specific metadata; changing output units will not resolve this conflict.")
-        correction = dict(known, sha256=digest)
+        with Path(path).open("rb") as source:
+            correction["sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+        check()
     for part in declared.sub_crs_list:
         if part.is_vertical:
             require(part.datum == datum.datum, "Source vertical datum contradicts confirmed vertical datum.")
@@ -153,9 +207,9 @@ def process_dem(paths, products, config, boundary, folder, check=lambda: None, p
     target = horizontal_crs(boundary["crs_wkt"])
     confirmations = [config.get("vertical_confirmations", {}).get(p["id"], config.get("source_vertical")) for p in products]
     infos, crss, datums = [], [], []
-    for path, confirmation in zip(paths, confirmations):
+    for path, product, confirmation in zip(paths, products, confirmations):
         check()
-        info, crs, datum = inspect_raster(path, confirmation)
+        info, crs, datum = inspect_raster(path, confirmation, product, check, progress)
         infos.append(info); crss.append(crs); datums.append(datum)
         if info.get("band_unit_correction"):
             progress("Processing: verified source band-unit metadata correction; see report.json.")

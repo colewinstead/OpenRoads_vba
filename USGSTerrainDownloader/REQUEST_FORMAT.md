@@ -77,6 +77,12 @@ metadata when every selected product agrees, retaining each source's citation.
 This is not a default datum. Unsupported, missing or conflicting metadata requires
 manual verification. Search products retain an optional `vertical_confirmation`;
 processing rejects a requested unit/datum that contradicts that detected record.
+For official USGS DEMs with matching explicit NAVD88 declarations, a conflicting
+band-unit tag triggers three online EPQS sample comparisons. All three must
+corroborate the declared unit before the worker records a `band_unit_correction`
+in the source report and continues. This does not override conflicting catalog
+metadata, ambiguous units or a conflicting embedded vertical CRS. Originals are
+unchanged, and correctly tagged rasters do not require these extra queries.
 Headless requests still require the explicit declarations above. `products.tsv`
 now has 12 fields: its original nine plus detected unit, vertical CRS and citation;
 update the Python worker and MVBA together.

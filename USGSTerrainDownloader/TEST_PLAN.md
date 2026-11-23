@@ -1,6 +1,56 @@
 # Repeatable test plan and evidence record
 
+## General USGS band-unit conflict verification (2026-11-23)
+
+A second AOI selected `USGS_1M_16_x52y400_TN_DavidsonCounty_D22.tif` and exposed
+the limit of the earlier single-file correction. The new tile's own XML also
+declares metres/NAVD88, while its TIFF band says US survey feet. The worker now
+uses metadata and independent samples for supported USGS DEMs across counties;
+the hardcoded file-fingerprint exception has been removed.
+
+Eligibility requires an HTTPS GeoTIFF under the official USGS staged-elevation
+host, a supported `dem1m`/`dem13` product and matching explicit unit/NAVD88
+declarations. It samples three distinct valid cells from quarter/half/three-quarter
+grid locations, skipping NoData, nonfinite samples and interpretations separated
+by less than 1 m. Source CRS coordinates are transformed to lon/lat for EPQS;
+source and reference elevations are compared in metres. Each difference must be
+at most `min(1 m, abs(declared_m - embedded_m) / 100)`. This is a conservative
+implementation gate for identifying a roughly 3.28-fold unit error, not an agency
+accuracy criterion or survey tolerance. Similar foot definitions cannot be
+distinguished this way and remain blocked. A reference may come from a different
+resolution or vintage; disagreement stops processing instead of loosening the gate.
+See [USGS's description of EPQS accuracy and interpolation](https://www.usgs.gov/faqs/how-accurate-are-elevations-generated-elevation-point-query-service-national-map).
+
+Queries retain verified TLS, a 30-second timeout each and a 64-KiB response limit.
+Cancellation is checked between queries. A network/service/malformed-response
+failure stops with an actionable diagnostic. The report records actual original
+tag, SHA-256, sample coordinates, declared-unit interpretation in metres,
+reference URL/raster/resolution/value, differences and the gate used. Correctly
+tagged files make no extra requests. No original is rewritten.
+
+The **63-test Windows offline suite passed without skips**, including a synthetic
+non-Davidson collection, geographic 1/3-arc-second data, both foot tag types,
+preservation of verified foot source metadata, numeric output scaling, original
+bytes, product-origin/metadata/datum gates, disagreement at the third sample,
+nonfinite/malformed/offline responses, NoData, indistinguishable foot units,
+cancellation and unchanged behavior for correct tags.
+
+Both original failed requests were replayed with their SHA-256-verified cached
+sources and live EPQS queries using the general code, without DEM downloads:
+
+| AOI | Valid TIFF cells | NoData gaps | TIFF elevation range (US survey feet) | XML points / faces | Largest EPQS difference (m) |
+| --- | --- | --- | --- | --- | --- |
+| Original (`x51y400`) | 61,514 | 0 | 493.847076 to 532.562195 | 63,818 / 125,330 | 0.044861 |
+| New (`x52y400`) | 56,838 | 0 | 475.854523 to 551.519226 | 59,764 / 116,600 | 0.101776 |
+
+Both finished `dem_complete` and their original SHA-256 values were unchanged.
+Evidence and recovered TIFF/XML stay under ignored
+`.runs/general-unit-verification-20261123-aoi1/` and `-aoi2/`. Actual ORD import
+and survey-control comparisons remain unperformed. No MVBA rebuild is needed.
+
 ## Verified Davidson County band-unit correction (2026-11-23)
+
+Historical first fix; superseded by the general verification above.
 
 The failed request for source `63daa1c3d34e9fa19a97d71e` confirmed metre/NAVD88
 source elevations and US-survey-foot output. Its TIFF band instead declared

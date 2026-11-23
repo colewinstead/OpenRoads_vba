@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import sys
 import tempfile
@@ -180,36 +181,102 @@ class ProcessingTests(unittest.TestCase):
             path=self.raster('invalid.tif',**kwargs)
             with self.assertRaises((ValueError,TypeError)): inspect_raster(path,confirmation)
 
-    def test_verified_band_unit_correction_scales_z_and_preserves_original(self):
-        source=self.raster(unit='US survey foot')
+    def usgs_product(self):
+        return dict(self.product,kind='dem1m',vertical_confirmation=self.confirm,
+                    url='https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/'
+                        'Synthetic_OtherCounty/TIFF/fixture.tif')
+
+    def test_usgs_tile_verifies_units_scales_z_and_preserves_original(self):
+        self.product=self.usgs_product()
+        source=self.raster(pixel=1,unit='US survey foot',values=np.full((24,24),100.))
         original=source.read_bytes()
-        digest=hashlib.sha256(original).hexdigest()
-        correction={'embedded_unit':'us-ft','unit':'m','vertical_crs':'EPSG:5703',
-                    'evidence':'Synthetic verified metadata correction; not real survey data.'}
-        with patch('terrain_processor.VERIFIED_BAND_UNIT_CORRECTIONS',{digest:correction},create=True):
+        responses=[io.BytesIO(json.dumps({'value':'100','resolution':1}).encode()) for _ in range(3)]
+        with patch('terrain_processor.open_https',side_effect=responses) as lookup:
             report=self.process([source])
-        ds=gdal.Open(report['output'])
-        value=ds.ReadAsArray()[0,0]; ds.Close()
+        ds=gdal.Open(report['output']); value=ds.ReadAsArray()[0,0]; ds.Close()
         self.assertEqual(value,np.float32(100*3937/1200))
-        self.assertAlmostEqual(report['elevation_multiplier'],3937/1200,places=14)
+        self.assertEqual(lookup.call_count,3)
+        samples=report['sources'][0]['band_unit_correction']['reference_samples']
+        self.assertEqual(len(samples),3)
+        self.assertEqual(len({(s['longitude'],s['latitude']) for s in samples}),3)
         info=report['sources'][0]
         self.assertEqual(info['band_unit'],'US survey foot')
-        self.assertEqual(info['band_unit_correction'],dict(correction,sha256=digest))
+        self.assertEqual(info['band_unit_correction']['sha256'],hashlib.sha256(original).hexdigest())
+        self.assertAlmostEqual(report['elevation_multiplier'],3937/1200,places=14)
         self.assertEqual(source.read_bytes(),original)
 
-    def test_band_unit_correction_requires_exact_bytes_units_and_datum(self):
+    def test_geographic_arc_second_dem_and_international_foot_tag(self):
+        source=self.raster(crs=4269,x=-87,y=36.12,pixel=1/10800,unit='ft',values=np.full((24,24),100.))
+        product=dict(self.usgs_product(),kind='dem13')
+        responses=[io.BytesIO(json.dumps({'value':'100','resolution':10}).encode()) for _ in range(3)]
+        with patch('terrain_processor.open_https',side_effect=responses):
+            info,_,_=inspect_raster(source,self.confirm,product)
+        correction=info['band_unit_correction']
+        self.assertEqual((correction['embedded_unit'],correction['unit']),('ft','m'))
+        self.assertTrue(all(abs(s['longitude']+87)<0.01 for s in correction['reference_samples']))
+
+    def test_verified_foot_metadata_is_preserved_instead_of_forcing_metres(self):
+        confirmation=dict(self.confirm,unit='us-ft')
+        self.product=dict(self.usgs_product(),vertical_confirmation=confirmation)
+        source=self.raster(unit='m')
+        responses=[io.BytesIO(json.dumps({'value':100*1200/3937,'resolution':1}).encode()) for _ in range(3)]
+        with patch('terrain_processor.open_https',side_effect=responses):
+            report=self.process([source],dict(self.config,source_vertical=confirmation))
+        ds=gdal.Open(report['output']); value=ds.ReadAsArray()[0,0]; ds.Close()
+        self.assertEqual(value,100)
+        self.assertEqual(report['elevation_multiplier'],1)
+        self.assertEqual(report['sources'][0]['band_unit_correction']['unit'],'us-ft')
+
+    def test_unit_correction_requires_verified_product_origin_unit_and_datum(self):
         source=self.raster(unit='us-ft')
-        digest=hashlib.sha256(source.read_bytes()).hexdigest()
-        correction={'embedded_unit':'us-ft','unit':'m','vertical_crs':'EPSG:5703','evidence':'Verified fixture.'}
-        cases=[{'0'*64:correction},
-               {digest:dict(correction,embedded_unit='ft')},
-               {digest:dict(correction,unit='ft')},
-               {digest:dict(correction,vertical_crs='EPSG:5714')}]
-        for corrections in cases:
-            with self.subTest(corrections=corrections), \
-                 patch('terrain_processor.VERIFIED_BAND_UNIT_CORRECTIONS',corrections,create=True):
+        product=self.usgs_product()
+        cases=[{},dict(product,kind='lidar'),dict(product,url=product['url'].replace('prd-tnm.s3.amazonaws.com','example.org')),
+               dict(product,vertical_confirmation=None),
+               dict(product,vertical_confirmation=dict(self.confirm,unit='ft')),
+               dict(product,vertical_confirmation=dict(self.confirm,crs='EPSG:5714'))]
+        for candidate in cases:
+            with self.subTest(product=candidate), patch('terrain_processor.open_https') as lookup:
                 with self.assertRaisesRegex(ValueError,'Source elevation unit.*embedded band unit'):
-                    inspect_raster(source,self.confirm)
+                    inspect_raster(source,self.confirm,candidate)
+                lookup.assert_not_called()
+
+    def test_reference_disagreement_failure_and_malformed_response_stop_correction(self):
+        source=self.raster(unit='us-ft')
+        cases=[([{'value':'100','resolution':1}]*2+[{'value':'30.48','resolution':1}], 'did not independently confirm'),
+               ([{'value':'nan','resolution':1}], 'did not independently confirm'),
+               ([{'value':'100','resolution':0}], 'did not independently confirm'),
+               ([{}], 'Cannot verify conflicting source units'),
+               ([OSError('offline')], 'Cannot verify conflicting source units')]
+        for values,message in cases:
+            responses=[v if isinstance(v,Exception) else io.BytesIO(json.dumps(v).encode()) for v in values]
+            with self.subTest(values=values), patch('terrain_processor.open_https',side_effect=responses):
+                with self.assertRaisesRegex(ValueError,message):
+                    inspect_raster(source,self.confirm,self.usgs_product())
+
+    def test_nodata_and_indistinguishable_foot_units_are_not_guessed(self):
+        for unit,values,confirmation in [('us-ft',np.full((4,4),-9999.),self.confirm),
+                                         ('ft',np.full((4,4),100.),dict(self.confirm,unit='us-ft'))]:
+            source=self.raster(unit=unit,values=values)
+            product=dict(self.usgs_product(),vertical_confirmation=confirmation)
+            with self.subTest(unit=unit), patch('terrain_processor.open_https') as lookup:
+                with self.assertRaisesRegex(ValueError,'Cannot independently distinguish'):
+                    inspect_raster(source,confirmation,product)
+                lookup.assert_not_called()
+
+    def test_unit_verification_cancellation_and_correct_tags_avoid_extra_queries(self):
+        source=self.raster(unit='us-ft')
+        response=io.BytesIO(json.dumps({'value':'100','resolution':1}).encode())
+        with patch('terrain_processor.open_https',return_value=response) as lookup:
+            def cancel():
+                if lookup.call_count: raise InterruptedError('cancel unit verification')
+            with self.assertRaisesRegex(InterruptedError,'cancel unit verification'):
+                inspect_raster(source,self.confirm,self.usgs_product(),cancel)
+            self.assertEqual(lookup.call_count,1)
+        source=self.raster('correct.tif')
+        with patch('terrain_processor.open_https') as lookup:
+            info,_,_=inspect_raster(source,self.confirm,self.usgs_product())
+            self.assertNotIn('band_unit_correction',info)
+            lookup.assert_not_called()
 
     def test_vertical_datum_mixing_rejected(self):
         a=self.raster(); b=self.raster('b.tif',x=300020)
