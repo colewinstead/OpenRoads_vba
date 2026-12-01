@@ -12,7 +12,7 @@ has now been assembled, compiled and saved in ORD 26.00.00.154. The included
 `USGSTerrainDownloader.mvba` is a **test build**. A native 2D self-check passed
 form initialization, explicit-confirmation defaults, GCS name display, in-memory
 shape vertices, programmatic boundary acceptance and unchanged DGN IDs/settings.
-The Windows suite now passes **63 tests**, including five standalone-launcher
+The Windows suite now passes **68 tests**, including five standalone-launcher
 tests. An actual ORD bridge test started the EXE and Python and read Python's
 expected invalid-schema response. A live search through the ORD dialog then
 completed and displayed **2 one-metre DEM candidates** for the user's test shape.
@@ -253,6 +253,11 @@ changes are required for explicit ribbon load/run.
    metadata links. Only then select products in the list. Publication date is not
    an accuracy ranking. Some geographic bounding-box candidates may fall outside
    an irregular boundary; processing uses the original polygon.
+   Select one tile if it contains the entire AOI with valid data, or multiple
+   adjacent tile IDs if the AOI crosses tile boundaries. Prefer one compatible
+   project/year; different projects can be alternative versions of the same tile.
+   Search results do not show a valid-data footprint map or a minimum tile count.
+   Keep **Allow/report NoData gaps** off when checking for complete coverage.
 6. For DEM processing, review the source elevation unit, vertical CRS and
    **Metadata citation** filled from supported selected-product declarations.
    All selected records must agree. If metadata cannot be resolved, verify every
@@ -274,7 +279,12 @@ changes are required for explicit ribbon load/run.
 8. Review overlaps, total size and the hard GiB cap (default 5). Select a coherent
    collection. Overlapping coverage fails unless you explicitly accept **last
    selected list row wins**. Gaps inside the polygon fail by default; the optional
-   gap checkbox retains/reports NoData. Unknown catalog sizes require explicit
+   gap checkbox retains/reports NoData. A catalog tile bounding box can overlap
+   your boundary while containing only NoData there; in that case select a
+   different collection. Reducing cell size or allowing gaps cannot supply
+   missing elevations. A wholly empty result is rejected and names the selected
+   products; a boundary with no output cell centers has a separate cell-size
+   diagnostic. Unknown catalog sizes require explicit
    acceptance and are still bounded by the hard transfer cap.
 9. Click **Download / Process**. Inputs disable while a child worker runs; the
    modeless dialog yields to ORD and updates search/download/processing states.

@@ -14,6 +14,9 @@ from crs_utils import UNIT_METERS, horizontal_crs, linear_factor, require, trans
 from usgs_client import open_https
 
 
+GRID_ALIGNMENT_TOLERANCE_CELLS = 1e-4  # 0.1 mm for 1-m DEMs; source origins are never edited.
+
+
 def gis():
     try:
         from osgeo import gdal, ogr, osr
@@ -83,10 +86,13 @@ def verify_usgs_band_unit(ds, product, confirmation, check, progress):
     embedded_unit = unit_name(band.GetUnitType())
     confirmed_factor, embedded_factor = UNIT_METERS[confirmation["unit"]], UNIT_METERS[embedded_unit]
     nodata = band.GetNoDataValue()
-    positions = dict.fromkeys((int(ds.RasterXSize*fx), int(ds.RasterYSize*fy))
-                              for fy in (0.25, 0.5, 0.75) for fx in (0.25, 0.5, 0.75))
+    positions = [(int(ds.RasterXSize*fx), int(ds.RasterYSize*fy))
+                 for fy in (0.25, 0.5, 0.75) for fx in (0.25, 0.5, 0.75)]
+    # Sparse project footprints can miss every coarse probe; fall back to a bounded finer grid.
+    positions.extend((int(ds.RasterXSize*(col+0.5)/64), int(ds.RasterYSize*(row+0.5)/64))
+                     for row in range(64) for col in range(64))
     candidates = []
-    for col, row in positions:
+    for col, row in dict.fromkeys(positions):
         check()
         value = float(band.ReadAsArray(col, row, 1, 1).item())
         if math.isfinite(value) and value != nodata and abs(value * (confirmed_factor-embedded_factor)) >= 1:
@@ -184,7 +190,8 @@ def compatible_tiles(infos, crss, confirmations, overlap_confirmed):
         require(confirmation["unit"] == confirmations[0]["unit"], "Mixed source elevation units are unsupported.")
         for origin, step, coordinate in ((gt[0], gt[1], other[0]), (gt[3], gt[5], other[3])):
             delta = (coordinate-origin)/step
-            require(abs(delta-round(delta)) < 1e-6, "Source grids are misaligned; mosaic requires aligned tiles.")
+            require(abs(delta-round(delta)) < GRID_ALIGNMENT_TOLERANCE_CELLS,
+                    "Source grids are misaligned; mosaic requires aligned tiles.")
     def extent(info):
         g = info["geotransform"]
         return g[0], g[3]+g[5]*info["height"], g[0]+g[1]*info["width"], g[3]
@@ -328,7 +335,12 @@ def process_dem(paths, products, config, boundary, folder, check=lambda: None, p
                     valid_count += int(samples.size)
                 output_band.WriteArray(a, x, y)
             progress(f"Processing: elevation units / coverage {min(y+256, warped.RasterYSize)}/{warped.RasterYSize} rows")
-        require(expected > 0 and valid_count > 0, "No valid DEM cell centers inside boundary. Reduce cell size or verify coverage.")
+        require(expected > 0, "No output cell centers fall inside the selected boundary. Reduce cell size.")
+        require(valid_count > 0,
+                f"No valid DEM elevations reached the boundary: all {expected:,} output cells are NoData. "
+                "Select different source products; catalog tile bounds can include empty areas. "
+                "Allow/report NoData gaps cannot create missing elevations. Selected: "
+                + "; ".join(p.get("title", p["id"]) for p in products))
         require(gaps == 0 or config.get("allow_gaps") is True,
                 f"Coverage gap: {gaps}/{expected} boundary cells are NoData. Select more coverage; output not released.")
         vertical = output_vertical(datums[0], output_unit)
@@ -370,6 +382,7 @@ def process_dem(paths, products, config, boundary, folder, check=lambda: None, p
                 "clipping": "target-grid polygon cell centers after horizontal resampling" if config.get("clip", True) else "disabled",
                 "valid_boundary_cells": valid_count, "expected_boundary_cells": expected,
                 "gap_cells": gaps, "overlaps": overlaps, "overlap_policy": "selected list order, last wins",
+                "source_grid_alignment_tolerance_cells": GRID_ALIGNMENT_TOLERANCE_CELLS,
                 "elevation_range": [minimum, maximum], "gdal_version": gdal.VersionInfo("--version"),
                 "warning": "Not survey-grade. No vertical datum shift performed. Validate with project control before design use."}
     finally:

@@ -1,5 +1,58 @@
 # Repeatable test plan and evidence record
 
+## Empty source coverage and sparse unit checks (2026-12-01)
+
+The user's `run-2026-12-01_11-40-09` selected the `x51y399` and `x52y399`
+`TN Middle B2 2018` products. Direct GDAL reads of the AOI bounding windows found
+zero valid cells out of 62,263 and 125,077 cells respectively; their NoData value
+is `-999999`. The same saved request reproduced the no-valid-cell failure before
+changes. This is an empty source footprint inside catalog tile bounds, not a
+cell-size or XY reprojection failure. Allowing NoData gaps cannot create elevations.
+
+The cached `TN_DavidsonCounty_D22` tiles for the same two grid positions instead
+have valid values throughout both bounding windows. Their sparse full-tile
+footprint exposed a separate unit-check limitation: all nine coarse probes could
+miss valid data. The checker now tries a bounded 64-by-64 fallback grid after
+the coarse probes, skips invalid/duplicate samples, and still requires three
+distinct valid samples and the unchanged EPQS unit-identification thresholds.
+
+Processing now distinguishes a polygon containing no output cell centers
+(reduce cell size) from a polygon whose output cells are all NoData (select
+different products). The latter diagnostic includes the selected product titles
+and explains why the gap checkbox cannot resolve wholly missing coverage. No
+empty TIFF is released, even when gaps are allowed.
+
+The adjacent newer tiles also have a 0.000018818-m easting and 0.000032496-m
+northing origin residual after removing whole cells. The former `1e-6`-cell
+alignment gate rejected this metadata rounding. The gate now permits less than
+`1e-4` cell (0.1 mm for a 1-m raster), records that tolerance in the processing
+report, preserves the original origins and still rejects larger shifts. This
+numerical allowance is an implementation decision, not an accuracy claim.
+A known 1%/2% plane fixture bounds output differences by slope times origin
+residual plus half a Float32 ULP; a separate fixture rejects offsets beyond the
+rounding allowance.
+
+The Windows GIS suite passes **68 tests without skips**. New regressions cover
+the sparse footprint missed by the nine probes, all-NoData sources with either
+gap setting, source preservation/output cleanup, and a thin polygon with no
+output cell centers, plus the alignment checks above.
+
+The same AOI completed using the two cached Davidson County D22 tiles: 126,563
+valid cells, zero TIFF NoData gaps, elevations 640.125488 to 712.160339 US survey
+feet, and LandXML with 129,834 points / 256,395 faces. The reported missing
+triangle area is 6.29e-9 square US survey feet, within the recorded numerical
+tolerance. Both source SHA-256 values were unchanged. An initial live EPQS
+request returned HTTP 504; a bounded diagnostic retry captured all six real
+responses. The final processing replay used those saved responses, with every
+unit check active, and no DEM downloads. The selected product IDs and evidence
+were explicitly changed to the two D22 records in the recovery request; the
+original request and selection were retained.
+
+Recovered outputs are under ignored `.runs/coverage-20261201-complete/`; the
+six reference responses are under `.runs/coverage-20261201-recovered-verified/`.
+The original 2018-source request still fails safely, now naming both products
+and all 126,563 empty cells. Native ORD import remains a separate validation gate.
+
 ## General USGS band-unit conflict verification (2026-11-23)
 
 A second AOI selected `USGS_1M_16_x52y400_TN_DavidsonCounty_D22.tif` and exposed

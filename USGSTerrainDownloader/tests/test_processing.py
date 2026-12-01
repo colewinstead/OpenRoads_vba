@@ -91,6 +91,29 @@ class ProcessingTests(unittest.TestCase):
         result=self.process([a,b],c,prepare_boundary(c))
         self.assertEqual(result['valid_boundary_cells'],8)
 
+    def test_tile_origin_roundoff_preserves_known_plane(self):
+        dx,dy=0.0002,-0.00033
+        xx,yy=np.meshgrid([5.,15.],[15.,5.])
+        a=self.raster(values=100+0.01*xx+0.02*yy)
+        b=self.raster('b.tif',x=300020+dx,y=3700020+dy,
+                      values=100+0.01*(xx+20+dx)+0.02*(yy+dy))
+        config=dict(self.config,elevation_unit='m',boundary=[[300000,3700000],[300040,3700000],
+                                                          [300040,3700020],[300000,3700020]])
+        report=self.process([a,b],config,prepare_boundary(config))
+        ds=gdal.Open(report['output']); values=ds.ReadAsArray(); ds.Close()
+        xx,yy=np.meshgrid([5.,15.,25.,35.],[15.,5.])
+        expected=100+0.01*xx+0.02*yy
+        error_bound=abs(0.01*dx)+abs(0.02*dy)+float(np.spacing(np.float32(expected.max())))/2
+        self.assertLessEqual(float(np.max(np.abs(values-expected))),error_bound)
+        self.assertEqual(report['gap_cells'],0)
+
+    def test_tile_origin_offsets_beyond_roundoff_are_rejected(self):
+        a=self.raster()
+        for dx,dy in [(0.01,0),(0,-0.01)]:
+            b=self.raster('b.tif',x=300020+dx,y=3700020+dy)
+            with self.subTest(dx=dx,dy=dy), self.assertRaisesRegex(ValueError,'Source grids are misaligned'):
+                self.process([a,b])
+
     def test_reprojected_clip_keeps_fully_covered_boundary_cells(self):
         from crs_utils import transformer
         x,y=transformer(4326,26916).transform(-88.9745,30.212,errcheck=True)
@@ -176,6 +199,24 @@ class ProcessingTests(unittest.TestCase):
         result=self.process([a],c)
         self.assertEqual(result['gap_cells'],1)
 
+    def test_empty_source_coverage_names_products_even_when_gaps_are_allowed(self):
+        source=self.raster(values=np.full((2,2),-9999.))
+        original=source.read_bytes()
+        for allow_gaps in (False,True):
+            with self.subTest(allow_gaps=allow_gaps):
+                with self.assertRaisesRegex(ValueError,'4.*NoData.*Select different source products.*Synthetic DEM'):
+                    self.process([source],dict(self.config,allow_gaps=allow_gaps))
+                self.assertFalse((self.root/'output/terrain.tif').exists())
+                self.assertFalse((self.root/'output/terrain.partial.tif').exists())
+        self.assertEqual(source.read_bytes(),original)
+
+    def test_boundary_without_output_cell_centers_has_cell_size_diagnostic(self):
+        source=self.raster()
+        config=dict(self.config,boundary=[[300000,3700000],[300020,3700000],[300020,3700001],
+                                         [300001,3700001],[300001,3700020],[300000,3700020]])
+        with self.assertRaisesRegex(ValueError,'No output cell centers.*Reduce cell size'):
+            self.process([source],config,prepare_boundary(config))
+
     def test_missing_crs_unit_conflict_unknown_vertical(self):
         for kwargs,confirmation in (({'crs':None},self.confirm),({'unit':'us-ft'},self.confirm),({},None)):
             path=self.raster('invalid.tif',**kwargs)
@@ -214,6 +255,17 @@ class ProcessingTests(unittest.TestCase):
         correction=info['band_unit_correction']
         self.assertEqual((correction['embedded_unit'],correction['unit']),('ft','m'))
         self.assertTrue(all(abs(s['longitude']+87)<0.01 for s in correction['reference_samples']))
+
+    def test_sparse_tile_unit_verification_finds_samples_outside_coarse_grid(self):
+        values=np.full((24,24),-9999.); values[:2,-3:]=100
+        source=self.raster(unit='us-ft',pixel=1,values=values)
+        responses=[io.BytesIO(json.dumps({'value':'100','resolution':1}).encode()) for _ in range(3)]
+        with patch('terrain_processor.open_https',side_effect=responses) as lookup:
+            info,_,_=inspect_raster(source,self.confirm,self.usgs_product())
+        samples=info['band_unit_correction']['reference_samples']
+        self.assertEqual(lookup.call_count,3)
+        self.assertEqual(len({(s['longitude'],s['latitude']) for s in samples}),3)
+        self.assertTrue(all(s['source_value']==100 for s in samples))
 
     def test_verified_foot_metadata_is_preserved_instead_of_forcing_metres(self):
         confirmation=dict(self.confirm,unit='us-ft')
