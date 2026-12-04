@@ -77,9 +77,17 @@ def run(config, job):
         job.status("Validating boundary / TNM catalog", True)
         client = TNMClient(check=job.check, progress=job.status)
         products = client.search(config["dataset"], boundary["bbox"])
+        excluded = []
+        if config["dataset"] != "lidar":
+            from terrain_coverage import filter_dem_products
+            products, excluded = filter_dem_products(products, boundary, job.folder.parent / "originals",
+                                                     job.check, job.status)
+        job.check()
         manifest = {"schema_version": 1, "utc": datetime.now(timezone.utc).isoformat(),
                     "boundary": boundary, "boundary_fingerprint": fingerprint(boundary),
                     "dataset": config["dataset"], "products": products}
+        if config["dataset"] != "lidar":
+            manifest["coverage_excluded"] = excluded
         atomic_json(job.folder / "search.json", manifest)
         ui_file(job.folder / "products.tsv", ["\t".join(clean(v) for v in (
             p["id"], p["title"], p["bytes"], p["publication"], p["resolution"], p["bbox"],
@@ -93,7 +101,15 @@ def run(config, job):
         ui_file(job.folder / "cell-size.txt", [format(1 / horizontal_crs(boundary["crs_wkt"]).axis_info[0].unit_conversion_factor, ".12g")]
                 if config["dataset"] == "dem1m" else [])
         job.state = "search_complete"
-        job.status(f"{len(products)} overlapping candidates. Review metadata and select products; search bbox may overselect irregular boundaries.", True)
+        if config["dataset"] == "lidar":
+            message = f"{len(products)} overlapping LiDAR candidates. Review metadata and select products."
+        else:
+            empty = sum(item["coverage"] == "no_data" for item in excluded)
+            unverified = len(excluded) - empty
+            message = f"DEM tiles with data: {len(products)}. Hidden: {empty} with no data, {unverified} unverified."
+            if unverified:
+                message += " See search.json for details."
+        job.status(message, True)
         return manifest
     manifest_path = Path(config["search_manifest"])
     require(manifest_path.is_file() and manifest_path.stat().st_size < 32*1024*1024, "Missing/oversized search manifest.")

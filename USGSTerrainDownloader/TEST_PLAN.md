@@ -1,5 +1,38 @@
 # Repeatable test plan and evidence record
 
+## DEM search coverage filter (2026-12-04)
+
+The offline job test checks the selectable manifest and VBA rows from an
+irregular polygon. It covers valid pixels outside the polygon, partly populated
+tiles, an explicit raster mask, a cached source, and a failed GeoTIFF open.
+
+The Windows launcher searched USGS using the boundary from
+`run-2026-12-04_12-28-26` and an empty destination cache. Its selectable list
+contained only `x51y399 TN Middle B2 2018`. Both `TN_DavidsonCounty_D22` and
+`TN Eastern 2 16 B16 Del1 2016` were excluded as NoData. A run with a mix of
+cached and uncached TIFFs produced the same list. The launcher run kept the
+originals cache empty. See `.runs/coverage-search-20261204-uncached/search/`.
+All 71 Windows OSGeo4W tests passed.
+
+## EPQS retries and reuse across boundaries (2026-12-04)
+
+The one-tile Davidson County request `run-2026-12-04_11-49-29` failed after
+EPQS returned HTTP 504. The offline regression test injects the same response
+and verifies a retry at the same coordinate and three successful comparisons.
+It also verifies reuse without HTTPS calls, fresh queries after TIFF bytes
+change, and refetching a saved value that fails the original tolerance.
+
+Replay against the exact `x51y399` TIFF used three previously captured USGS
+responses. The largest difference was 0.0365 m. A second verification reused
+all three saved values with networking disabled in the test. The selected
+boundary still had zero valid cells from this TIFF. The overlapping
+`x51y399 TN Middle B2 2018` product processed the saved boundary with 58,613
+valid output cells, zero NoData gaps, and 62,536 LandXML points and 121,147
+faces. Evidence and outputs are in `.runs/epqs-recovery-20261204/`.
+
+The Windows OSGeo4W suite passed all 70 tests. Native ORD import and a fresh
+EPQS response were outside this verification.
+
 ## Empty source coverage and sparse unit checks (2026-12-01)
 
 The user's `run-2026-12-01_11-40-09` selected the `x51y399` and `x52y399`

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'python'))
 from crs_utils import prepare_boundary
 from terrain_processor import process_dem, inspect_raster
@@ -267,6 +268,47 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(len({(s['longitude'],s['latitude']) for s in samples}),3)
         self.assertTrue(all(s['source_value']==100 for s in samples))
 
+    def test_epqs_gateway_timeout_retries_the_same_sample(self):
+        source = self.raster(unit='us-ft')
+        timeout = HTTPError('https://epqs.nationalmap.gov/v1/json', 504, 'Gateway Timeout', None, None)
+        responses = [timeout] + [io.BytesIO(b'{"value": 100, "resolution": 1}') for _ in range(3)]
+        with patch('terrain_processor.open_https', side_effect=responses) as lookup, patch('usgs_client.time.sleep'):
+            info, _, _ = inspect_raster(source, self.confirm, self.usgs_product())
+        self.assertEqual(lookup.call_count, 4)
+        self.assertEqual(lookup.call_args_list[0], lookup.call_args_list[1])
+        self.assertEqual(len(info['band_unit_correction']['reference_samples']), 3)
+
+    def test_epqs_evidence_is_reused_only_for_the_verified_source(self):
+        source = self.raster(unit='us-ft')
+        product = self.usgs_product()
+        responses = [io.BytesIO(b'{"value": 100, "resolution": 1}') for _ in range(3)]
+        with patch('terrain_processor.open_https', side_effect=responses):
+            inspect_raster(source, self.confirm, product)
+
+        with patch('terrain_processor.open_https') as lookup:
+            info, _, _ = inspect_raster(source, self.confirm, product)
+            lookup.assert_not_called()
+        samples = info['band_unit_correction']['reference_samples']
+        self.assertEqual(len(samples), 3)
+        self.assertTrue(all(sample['reference_reused'] for sample in samples))
+
+        cache = source.with_suffix('.tif.epqs-v1.json')
+        saved = json.loads(cache.read_text(encoding='utf-8'))
+        saved['references'][samples[0]['reference_url']]['value'] = 30.48
+        cache.write_text(json.dumps(saved), encoding='utf-8')
+        with patch('terrain_processor.open_https', return_value=io.BytesIO(b'{"value": 100, "resolution": 1}')) as lookup:
+            info, _, _ = inspect_raster(source, self.confirm, product)
+            lookup.assert_called_once_with(samples[0]['reference_url'])
+        self.assertFalse(info['band_unit_correction']['reference_samples'][0]['reference_reused'])
+
+        with gdal.Open(str(source), gdal.GA_Update) as changed:
+            changed.SetMetadataItem('TEST_REVISION', 'changed bytes')
+        timeout = HTTPError('https://epqs.nationalmap.gov/v1/json', 504, 'Gateway Timeout', None, None)
+        with patch('terrain_processor.open_https', side_effect=timeout) as lookup, patch('usgs_client.time.sleep'):
+            with self.assertRaisesRegex(ValueError, 'Retry Download / Process.*504'):
+                inspect_raster(source, self.confirm, product)
+            self.assertEqual(lookup.call_count, 3)
+
     def test_verified_foot_metadata_is_preserved_instead_of_forcing_metres(self):
         confirmation=dict(self.confirm,unit='us-ft')
         self.product=dict(self.usgs_product(),vertical_confirmation=confirmation)
@@ -298,10 +340,10 @@ class ProcessingTests(unittest.TestCase):
                ([{'value':'nan','resolution':1}], 'did not independently confirm'),
                ([{'value':'100','resolution':0}], 'did not independently confirm'),
                ([{}], 'Cannot verify conflicting source units'),
-               ([OSError('offline')], 'Cannot verify conflicting source units')]
+               ([OSError('offline')]*3, 'Cannot verify conflicting source units')]
         for values,message in cases:
             responses=[v if isinstance(v,Exception) else io.BytesIO(json.dumps(v).encode()) for v in values]
-            with self.subTest(values=values), patch('terrain_processor.open_https',side_effect=responses):
+            with self.subTest(values=values), patch('terrain_processor.open_https',side_effect=responses), patch('usgs_client.time.sleep'):
                 with self.assertRaisesRegex(ValueError,message):
                     inspect_raster(source,self.confirm,self.usgs_product())
 

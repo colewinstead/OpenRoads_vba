@@ -7,8 +7,8 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'python'))
 from main import Job, run, ui_file, atomic_json
 from test_crs import request
-from test_usgs import item
-from usgs_client import normalize
+from test_usgs import Response, item
+from usgs_client import download, normalize
 try:
     from osgeo import gdal
     HAS_GDAL=True
@@ -109,11 +109,13 @@ class JobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             folder=Path(root)
             config=dict(request(),action='search',dataset='dem1m')
-            with patch('main.TNMClient') as client:
+            with patch('main.TNMClient') as client, patch('terrain_coverage.filter_dem_products') as coverage:
                 product = item()
                 product.update(body='All bare earth elevation values are in meters and are referenced to the North American Vertical Datum of 1988 (NAVD88).',
                                metaUrl='https://example.org/product/1')
-                client.return_value.search.return_value=[normalize(product,'dem1m')]
+                products = [normalize(product,'dem1m')]
+                client.return_value.search.return_value = products
+                coverage.return_value = products, []
                 result=run(config,Job(folder))
             self.assertEqual(result['products'][0]['id'],'1')
             self.assertEqual((folder/'products.tsv').read_bytes()[:2],b'\xff\xfe')
@@ -134,8 +136,10 @@ class JobTests(unittest.TestCase):
             product = dict(item(), body='All bare earth elevation values are in meters and are referenced to the North American Vertical Datum of 1988 (NAVD88).',
                            metaUrl='https://example.org/product/1')
             config = dict(request(), action='search', dataset='dem1m')
-            with patch('main.TNMClient') as client:
-                client.return_value.search.return_value = [normalize(product, 'dem1m')]
+            with patch('main.TNMClient') as client, patch('terrain_coverage.filter_dem_products') as coverage:
+                products = [normalize(product, 'dem1m')]
+                client.return_value.search.return_value = products
+                coverage.return_value = products, []
                 run(config, Job(folder))
             config.update(action='process', selected_ids=['1'], search_manifest=str(folder/'search.json'))
             for unit, crs in (('us-ft', 'EPSG:5703'), ('m', 'EPSG:5714')):
@@ -157,7 +161,7 @@ class JobTests(unittest.TestCase):
             folder=Path(root)
             c=dict(request(),action='search',dataset='dem1m')
             p=normalize(item(),'dem1m');p['bytes']=None
-            with patch('main.TNMClient') as client:
+            with patch('main.TNMClient') as client, patch('terrain_coverage.filter_dem_products', return_value=([p], [])):
                 client.return_value.search.return_value=[p]; run(c,Job(folder))
             c.update(action='process',selected_ids=['1'],search_manifest=str(folder/'search.json'))
             with patch('main.download') as transfer:
@@ -175,6 +179,48 @@ class JobTests(unittest.TestCase):
             self.assertTrue(result['python'])
 
     @unittest.skipUnless(HAS_GDAL,'GDAL unavailable')
+    def test_dem_search_only_lists_tiles_with_elevations_in_polygon(self):
+        from test_processing import ProcessingTests
+        import numpy as np
+
+        helper = ProcessingTests()
+        helper.setUp()
+        self.addCleanup(helper.tearDown)
+        originals = helper.root / 'originals'
+        search = helper.root / 'search'
+        search.mkdir()
+        config = dict(helper.config, schema_version=1, action='search', dataset='dem1m',
+                      boundary=[[300000, 3700000], [300040, 3700000], [300040, 3700010],
+                                [300010, 3700010], [300010, 3700040], [300000, 3700040]])
+        products = [normalize(item(n), 'dem1m') for n in range(1, 6)]
+        empty = np.full((4, 4), -9999.0)
+        outside = empty.copy()
+        outside[0, 3] = 100
+        partial = empty.copy()
+        partial[0, 0] = 100
+        masked = helper.raster('masked.tif', y=3700040, values=partial)
+        with gdal.Open(str(masked), gdal.GA_Update) as ds:
+            ds.CreateMaskBand(gdal.GMF_PER_DATASET)
+            ds.GetRasterBand(1).GetMaskBand().Fill(0)
+        for product, values in zip(products[:2], (outside, partial)):
+            tile = helper.raster(product['id'] + '.tif', y=3700040, values=values)
+            download(product, originals, 1_000_000, opener=lambda url: Response(tile.read_bytes()))
+        remote = helper.raster('remote.tif', y=3700040, values=partial)
+        remote_paths = {products[2]['url']: remote, products[3]['url']: search/'unreadable.tif',
+                        products[4]['url']: masked}
+        with patch('main.TNMClient') as client, patch('terrain_coverage.remote_dem_path', side_effect=remote_paths.__getitem__) as uncached:
+            client.return_value.search.return_value = products
+            result = run(config, Job(search))
+            self.assertEqual(uncached.call_count, 3)
+        self.assertEqual([p['id'] for p in result['products']], ['2', '3'])
+        self.assertEqual([(p['id'], p['coverage']) for p in result['coverage_excluded']],
+                         [('1', 'no_data'), ('4', 'unverified'), ('5', 'no_data')])
+        rows = (search/'products.tsv').read_text(encoding='utf-16').splitlines()
+        self.assertEqual([row.split('\t')[0] for row in rows], ['2', '3'])
+        self.assertTrue(all(len(row.split('\t')) == 12 for row in rows))
+        self.assertIn('2 with no data, 1 unverified', (search/'status.txt').read_text(encoding='utf-16'))
+
+    @unittest.skipUnless(HAS_GDAL,'GDAL unavailable')
     def test_full_job_and_failure_report_with_tiny_raster(self):
         from test_processing import ProcessingTests
         helper=ProcessingTests(); helper.setUp()
@@ -184,7 +230,7 @@ class JobTests(unittest.TestCase):
             c=dict(helper.config,schema_version=1,action='search',dataset='dem1m')
             search=helper.root/'search'; search.mkdir()
             p=normalize(item(),'dem1m')
-            with patch('main.TNMClient') as client:
+            with patch('main.TNMClient') as client, patch('terrain_coverage.remote_dem_path', return_value=source):
                 client.return_value.search.return_value=[p];run(c,Job(search))
             c.update(action='process',selected_ids=['1'],search_manifest=str(search/'search.json'),max_download_bytes=1000000)
             for clip in (True,False):

@@ -31,7 +31,11 @@ be two-dimensional and projected, with conventional east/north axes. Dataset key
 
 Search writes `search.json`, `products.tsv`, `extent.txt`, `status.json` and
 `status.txt` beside the request. Products start unselected. Keep `search.json`
-unchanged: its full raw catalog metadata is the source-selection record.
+unchanged because it is the source-selection record. DEM search requires GDAL
+and includes only products with valid native raster cells overlapping the
+polygon. `coverage_excluded` lists omitted DEM product IDs and titles with
+`no_data` or `unverified` coverage and any read error. The form's selectable
+rows still use the existing 12-column `products.tsv` format.
 Search also writes UTF-16 `cell-size.txt`: the 1-metre dataset suggests one metre
 converted to the validated horizontal CRS's native units; other datasets leave it
 empty. The form fills a blank field or replaces its preceding automatic value,
@@ -78,7 +82,8 @@ This is not a default datum. Unsupported, missing or conflicting metadata requir
 manual verification. Search products retain an optional `vertical_confirmation`;
 processing rejects a requested unit/datum that contradicts that detected record.
 For official USGS DEMs with matching explicit NAVD88 declarations, a conflicting
-band-unit tag triggers three online EPQS sample comparisons. All three must
+band-unit tag triggers three EPQS sample comparisons, using live queries with
+bounded retries or saved reference values for the exact source tile. All three must
 corroborate the declared unit before the worker records a `band_unit_correction`
 in the source report and continues. This does not override conflicting catalog
 metadata, ambiguous units or a conflicting embedded vertical CRS. Originals are

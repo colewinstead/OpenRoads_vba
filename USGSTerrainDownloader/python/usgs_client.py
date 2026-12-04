@@ -5,7 +5,7 @@ import math
 import re
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -36,27 +36,34 @@ def open_https(url):
     return response
 
 
+def read_https_json(url, max_bytes, opener, check, retry=lambda message: None):
+    for attempt in range(3):
+        check()
+        try:
+            with opener(url) as response:
+                raw = response.read(max_bytes + 1)
+            require(len(raw) <= max_bytes, f"HTTPS JSON response exceeds {max_bytes:,} bytes.")
+            return json.loads(raw)
+        except OSError as error:
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code not in (429, 500, 502, 503, 504):
+                    raise
+            if isinstance(error, InterruptedError) or attempt == 2:
+                raise
+            retry(f"{error}. Retrying (attempt {attempt + 2}/3).")
+            for _ in range(10 * (attempt + 1)):
+                check()
+                time.sleep(0.1)
+
+
 class TNMClient:
     def __init__(self, opener=open_https, check=lambda: None, progress=lambda message: None):
         self.opener, self.check, self.progress = opener, check, progress
 
     def get_json(self, endpoint, params=None):
         url = BASE + endpoint + ("?" + urlencode(params) if params else "")
-        for attempt in range(3):
-            self.check()
-            try:
-                with self.opener(url) as response:
-                    raw = response.read(16 * 1024 * 1024 + 1)
-                    require(len(raw) <= 16 * 1024 * 1024, "API response exceeds 16 MiB.")
-                    return json.loads(raw)
-            except (HTTPError, URLError, TimeoutError, OSError) as error:
-                if isinstance(error, HTTPError) and error.code not in (429, 500, 502, 503, 504):
-                    raise
-                if attempt == 2:
-                    raise
-                for _ in range(10 * (attempt + 1)):
-                    self.check()
-                    time.sleep(0.1)
+        return read_https_json(url, 16 * 1024 * 1024, self.opener, self.check)
 
     def search(self, kind, bbox, limit=500):
         require(kind in DATASETS, "Unknown dataset choice.")
@@ -153,25 +160,36 @@ def normalize(item, kind):
             "raw": item}
 
 
+def source_cache_path(product, folder):
+    suffix = Path(urlparse(https_url(product["url"])).path).suffix.lower()
+    require(suffix in (".tif", ".tiff", ".las", ".laz"), "Unsupported source file type.")
+    return Path(folder) / (hashlib.sha256(product["url"].encode()).hexdigest()[:24] + suffix)
+
+
+def verified_source_receipt(path, url, check):
+    receipt = path.with_suffix(path.suffix + ".json")
+    if not path.is_file() or not receipt.is_file():
+        return None
+    saved = json.loads(receipt.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict) or saved.get("url") != url or saved.get("bytes") != path.stat().st_size:
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024*1024), b""):
+            check()
+            digest.update(block)
+    return saved if saved.get("sha256") == digest.hexdigest() else None
+
+
 def _download(product, folder, remaining_bytes, check, progress, opener):
     """Restart interrupted transfer safely; only reuse files with a matching local SHA-256 receipt."""
     require(remaining_bytes > 0, "Download budget exhausted.")
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    suffix = Path(urlparse(https_url(product["url"])).path).suffix.lower()
-    require(suffix in (".tif", ".tiff", ".las", ".laz"), "Unsupported source file type.")
-    path = folder / (hashlib.sha256(product["url"].encode()).hexdigest()[:24] + suffix)
+    path = source_cache_path(product, folder)
     receipt = path.with_suffix(path.suffix + ".json")
-    if path.exists() and receipt.exists():
-        saved = json.loads(receipt.read_text(encoding="utf-8"))
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024*1024), b""):
-                check()
-                digest.update(block)
-        if saved.get("url") == product["url"] and saved.get("sha256") == digest.hexdigest():
-            require(0 < path.stat().st_size <= remaining_bytes, "Cached source exceeds download budget.")
-            return path, saved
+    saved = verified_source_receipt(path, product["url"], check)
+    if saved is not None:
+        require(0 < saved["bytes"] <= remaining_bytes, "Cached source exceeds download budget.")
+        return path, saved
     require(not path.exists(), f"Existing source lacks a matching receipt: {path}. Move it aside before retrying.")
     temp = path.with_suffix(path.suffix + ".part")
     digest, received = hashlib.sha256(), 0

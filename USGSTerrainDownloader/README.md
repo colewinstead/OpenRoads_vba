@@ -158,9 +158,16 @@ source-specific unit/NAVD88 metadata and agreement at all three sample locations
 Unverified products, reference disagreement and ambiguous foot definitions stop
 processing. Correctly tagged DEMs need no additional queries.
 
-**Online EPQS access is required when unit tags conflict.** A service/network failure
-stops processing with a retry diagnostic. The original file remains unchanged;
-the report records its tag, SHA-256, reference URLs, values and correction in
+For a conflicting tile without saved evidence, the worker queries EPQS and makes
+up to three attempts per sample after a temporary network or service failure.
+After all three comparisons pass, it saves the reference values beside the
+downloaded TIFF in the destination's `originals` folder. A new boundary using the
+same tile can reuse those values offline. The worker matches the product URL and
+ID, TIFF SHA-256, source unit and vertical CRS, then repeats the three comparisons
+at the same coordinates against the current raster values. If EPQS remains
+unavailable and the worker lacks enough matching evidence, processing stops with
+a retry message. The report records the tag, SHA-256, reference URLs, values, reuse
+and correction in
 `report.json.processing.sources[].band_unit_correction`. This verifies the unit
 interpretation, not survey accuracy or a vertical datum transformation. See the
 [verification evidence](TEST_PLAN.md#general-usgs-band-unit-conflict-verification-2026-11-23).
@@ -249,15 +256,19 @@ changes are required for explicit ribbon load/run.
    writable `USGS_Terrain` subfolder beside the DGN; read-only/managed locations
    fall back to `%LOCALAPPDATA%\USGSTerrainDownloader`, then `%TEMP%`. Use Browse
    to choose your intended project location.
-5. Click **Search USGS**. Review the WGS84 bounding extent, product details and
-   metadata links. Only then select products in the list. Publication date is not
-   an accuracy ranking. Some geographic bounding-box candidates may fall outside
-   an irregular boundary; processing uses the original polygon.
+5. Click **Search USGS**. For DEMs, the worker checks the original polygon against
+   the GeoTIFFs and lists only tiles with at least one valid elevation cell
+   overlapping the boundary. It uses cached originals when available and reads
+   the required GeoTIFF blocks over HTTPS for uncached tiles. The status shows
+   how many candidates had no data or could not be verified. See `search.json`
+   in the search output folder for the excluded tiles and any read errors.
+   Review the WGS84 extent, product details and metadata links before selecting.
    Select one tile if it contains the entire AOI with valid data, or multiple
    adjacent tile IDs if the AOI crosses tile boundaries. Prefer one compatible
    project/year; different projects can be alternative versions of the same tile.
-   Search results do not show a valid-data footprint map or a minimum tile count.
-   Keep **Allow/report NoData gaps** off when checking for complete coverage.
+   Search confirms some coverage per tile. **Download / Process** checks coverage
+   across the final output grid. Keep **Allow/report NoData gaps** off when
+   checking for complete coverage. LiDAR search still uses catalog bounds.
 6. For DEM processing, review the source elevation unit, vertical CRS and
    **Metadata citation** filled from supported selected-product declarations.
    All selected records must agree. If metadata cannot be resolved, verify every
@@ -331,7 +342,8 @@ off the source terrain display. The new LandXML path avoids that additional clip
 when ORD imports the stored Definition.
 
 The existing MVBA and launcher use the updated Python files without rebuilding.
-Keep the complete `python` folder together, including `landxml_export.py`.
+Keep the complete `python` folder together, including `landxml_export.py` and
+`terrain_coverage.py`.
 
 ## Files and recovery
 
@@ -340,8 +352,9 @@ create `terrain-YYYY-MM-DD_HH-MM-SS` folders using local time. Name collisions
 receive `-02`, `-03`, etc. Existing folders and the shared `originals` cache
 are left in place. `request.json` is UTF-8;
 `status.json` is machine-readable; `status.txt`, `products.tsv` and `extent.txt`
-are UTF-16 for VBA. Writes replace temporary files atomically. Searches save full
-TNM product metadata in `search.json`. Processing writes an incremental report
+are UTF-16 for VBA. Writes replace temporary files atomically. Searches save
+full TNM metadata for listed products and the DEM coverage exclusions in
+`search.json`. Processing writes an incremental report
 with selected products, verified download sizes, SHA-256 hashes, actual raster
 metadata, horizontal pipeline, elevation multiplier, vertical evidence and gaps.
 

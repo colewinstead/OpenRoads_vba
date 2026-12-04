@@ -5,13 +5,14 @@ from contextlib import suppress
 import math
 import subprocess
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode, urlparse
 
 from pyproj import CRS
 from pyproj.exceptions import ProjError
 from pyproj.crs import CompoundCRS
 from crs_utils import UNIT_METERS, horizontal_crs, linear_factor, require, transformer
-from usgs_client import open_https
+from usgs_client import open_https, read_https_json
 
 
 GRID_ALIGNMENT_TOLERANCE_CELLS = 1e-4  # 0.1 mm for 1-m DEMs; source origins are never edited.
@@ -67,7 +68,48 @@ def output_vertical(datum, unit):
     return CRS.from_json_dict(obj)
 
 
-def verify_usgs_band_unit(ds, product, confirmation, check, progress):
+def read_epqs_cache(path, identity):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(65537)
+        saved = json.loads(raw) if len(raw) <= 65536 else None
+        if (isinstance(saved, dict) and saved.get("source") == identity
+                and isinstance(saved.get("references"), dict)):
+            return saved["references"]
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def write_epqs_cache(path, identity, references):
+    # Concurrent jobs may verify the same tile. Publish only complete evidence.
+    temp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump({"source": identity, "references": references}, stream, allow_nan=False)
+        temp.replace(path)
+    except (OSError, ValueError):
+        pass  # The verified result remains usable when the optional cache cannot be written.
+    finally:
+        if temp is not None:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+
+def usable_epqs_values(reference, confirmed_m, tolerance):
+    try:
+        elevation = float(reference["value"])
+        resolution = float(reference["resolution"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if (math.isfinite(elevation) and math.isfinite(resolution) and resolution > 0
+            and abs(confirmed_m - elevation) <= tolerance):
+        return elevation, resolution
+    return None
+
+
+def verify_usgs_band_unit(ds, path, product, confirmation, check, progress):
     """Resolve a band-tag conflict only with explicit metadata and independent elevation samples."""
     product = product or {}
     detected = product.get("vertical_confirmation") or {}
@@ -100,81 +142,98 @@ def verify_usgs_band_unit(ds, product, confirmation, check, progress):
         if len(candidates) == 3:
             break
     require(len(candidates) == 3, "Cannot independently distinguish the conflicting units: need three valid DEM samples with at least 1 m separation between unit interpretations.")
+    path = Path(path)
+    with path.open("rb") as source:
+        sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    check()
+    identity = {"product_id": product["id"], "url": product["url"], "sha256": sha256,
+                "embedded_unit": embedded_unit, "unit": confirmation["unit"], "vertical_crs": confirmation["crs"]}
+    cache_path = path.with_suffix(path.suffix + ".epqs-v1.json")
+    cached = read_epqs_cache(cache_path, identity)
+    references = {}
     to_lonlat = transformer(CRS.from_wkt(ds.GetProjection()).to_2d(), 4326)
     samples = []
     for col, row, value in candidates:
         check()
-        progress(f"Verifying conflicting source units with USGS EPQS: sample {len(samples)+1}/3")
         lon, lat = to_lonlat.transform(gt[0]+(col+0.5)*gt[1], gt[3]+(row+0.5)*gt[5], errcheck=True)
         url = "https://epqs.nationalmap.gov/v1/json?" + urlencode({
             "x": lon, "y": lat, "units": "Meters", "wkid": 4326, "includeDate": "True"})
-        try:
-            with open_https(url) as response:
-                raw = response.read(65537)
-            require(len(raw) <= 65536, "USGS EPQS response exceeds 64 KiB.")
-            reference = json.loads(raw)
-            elevation, resolution = float(reference["value"]), float(reference["resolution"])
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError(f"Cannot verify conflicting source units with USGS EPQS. Check network/service availability and retry. {exc}") from exc
-        check()
         # Unit identification only: <= 1 m and <= 1% of the separation between interpretations.
         confirmed_m = value * confirmed_factor
         tolerance = min(1.0, abs(confirmed_m - value * embedded_factor) / 100)
-        require(math.isfinite(elevation) and math.isfinite(resolution) and resolution > 0
-                and abs(confirmed_m-elevation) <= tolerance,
+        reference = cached.get(url)
+        values = usable_epqs_values(reference, confirmed_m, tolerance)
+        reused = values is not None
+        if not reused:
+            label = f"Verifying conflicting source units with USGS EPQS: sample {len(samples)+1}/3"
+            progress(label)
+            try:
+                reference = read_https_json(url, 65536, open_https, check,
+                                            lambda message: progress(f"{label}. {message}"))
+                if not isinstance(reference, dict) or not {"value", "resolution"} <= reference.keys():
+                    raise ValueError("Missing elevation or resolution in the EPQS response.")
+            except InterruptedError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Cannot verify conflicting source units with USGS EPQS for {product['title']}. "
+                                 f"Retry Download / Process when the service is available. {exc}") from exc
+            check()
+            values = usable_epqs_values(reference, confirmed_m, tolerance)
+        require(values is not None,
                 "USGS EPQS did not independently confirm the metadata elevation unit for this conflicting DEM; output not released.")
+        elevation, resolution = values
+        references[url] = {"value": elevation, "resolution": resolution, "rasterId": reference.get("rasterId")}
         samples.append({"longitude": lon, "latitude": lat, "source_value": value,
                         "confirmed_value_m": confirmed_m,
                         "reference_m": elevation, "difference_m": confirmed_m-elevation,
                         "allowed_difference_m": tolerance, "reference_resolution_m": resolution,
-                        "reference_raster_id": reference.get("rasterId"), "reference_url": url})
+                        "reference_raster_id": reference.get("rasterId"), "reference_url": url,
+                        "reference_reused": reused})
+    if not all(sample["reference_reused"] for sample in samples):
+        write_epqs_cache(cache_path, identity, references)
     return {"embedded_unit": embedded_unit, "unit": confirmation["unit"], "vertical_crs": confirmation["crs"],
             "evidence": "Explicit USGS product metadata and three EPQS comparisons independently confirm "
                         "the source elevation unit despite the conflicting band tag. "
                         + detected.get("evidence", ""),
-            "reference_samples": samples}
+            "sha256": sha256, "reference_samples": samples}
 
 
 def inspect_raster(path, confirmation, product=None, check=lambda: None, progress=lambda message: None):
     gdal, _, _, _ = gis()
-    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
-    require(ds is not None and ds.RasterCount == 1, "DEM must be a readable, single-band raster.")
-    require(ds.GetProjection(), f"Source raster has no CRS: {path}")
-    declared = CRS.from_wkt(ds.GetProjection())
-    hcrs = declared.to_2d()
-    require(hcrs.is_projected or hcrs.is_geographic, "Unsupported raster horizontal CRS.")
-    band = ds.GetRasterBand(1)
-    scale, offset = band.GetScale(), band.GetOffset()
-    require(scale in (None, 1) and offset in (None, 0), "Scaled/offset raster bands require explicit unpacking outside this tool.")
-    require(not gdal.DataTypeIsComplex(band.DataType), "Complex-valued DEM is unsupported.")
-    datum = vertical_contract(confirmation)
-    embedded_unit = unit_name(band.GetUnitType())
-    correction = None
-    if embedded_unit and embedded_unit != confirmation["unit"]:
-        correction = verify_usgs_band_unit(ds, product, confirmation, check, progress)
-        require(correction,
-                f"Source elevation unit {confirmation['unit']!r} contradicts its embedded band unit "
-                f"{band.GetUnitType()!r}: {Path(path).name}. Verify source-specific metadata; changing output units will not resolve this conflict.")
-        with Path(path).open("rb") as source:
-            correction["sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
-        check()
-    for part in declared.sub_crs_list:
-        if part.is_vertical:
-            require(part.datum == datum.datum, "Source vertical datum contradicts confirmed vertical datum.")
-            factor = part.axis_info[0].unit_conversion_factor
-            require(abs(factor - UNIT_METERS[confirmation["unit"]]) < 1e-12,
-                    "Source vertical CRS unit contradicts confirmed elevation unit.")
-    gt = ds.GetGeoTransform()
-    require(gt[1] > 0 and gt[5] < 0 and gt[2] == 0 and gt[4] == 0,
-            "Only north-up unrotated source DEMs are supported.")
-    info = {"path": str(path), "crs_wkt": declared.to_wkt(), "horizontal_wkt": hcrs.to_wkt(),
-            "geotransform": list(gt), "width": ds.RasterXSize, "height": ds.RasterYSize,
-            "band_type": gdal.GetDataTypeName(band.DataType),
-            "nodata": str(band.GetNoDataValue()), "band_unit": band.GetUnitType(),
-            "vertical_confirmation": confirmation, "dataset_metadata": ds.GetMetadata()}
-    if correction:
-        info["band_unit_correction"] = correction
-    ds = None
+    with gdal.Open(str(path), gdal.GA_ReadOnly) as ds:
+        require(ds.RasterCount == 1, "DEM must be a readable, single-band raster.")
+        require(ds.GetProjection(), f"Source raster has no CRS: {path}")
+        declared = CRS.from_wkt(ds.GetProjection())
+        hcrs = declared.to_2d()
+        require(hcrs.is_projected or hcrs.is_geographic, "Unsupported raster horizontal CRS.")
+        band = ds.GetRasterBand(1)
+        scale, offset = band.GetScale(), band.GetOffset()
+        require(scale in (None, 1) and offset in (None, 0), "Scaled/offset raster bands require explicit unpacking outside this tool.")
+        require(not gdal.DataTypeIsComplex(band.DataType), "Complex-valued DEM is unsupported.")
+        datum = vertical_contract(confirmation)
+        embedded_unit = unit_name(band.GetUnitType())
+        correction = None
+        if embedded_unit and embedded_unit != confirmation["unit"]:
+            correction = verify_usgs_band_unit(ds, path, product, confirmation, check, progress)
+            require(correction,
+                    f"Source elevation unit {confirmation['unit']!r} contradicts its embedded band unit "
+                    f"{band.GetUnitType()!r}: {Path(path).name}. Verify source-specific metadata; changing output units will not resolve this conflict.")
+        for part in declared.sub_crs_list:
+            if part.is_vertical:
+                require(part.datum == datum.datum, "Source vertical datum contradicts confirmed vertical datum.")
+                factor = part.axis_info[0].unit_conversion_factor
+                require(abs(factor - UNIT_METERS[confirmation["unit"]]) < 1e-12,
+                        "Source vertical CRS unit contradicts confirmed elevation unit.")
+        gt = ds.GetGeoTransform()
+        require(gt[1] > 0 and gt[5] < 0 and gt[2] == 0 and gt[4] == 0,
+                "Only north-up unrotated source DEMs are supported.")
+        info = {"path": str(path), "crs_wkt": declared.to_wkt(), "horizontal_wkt": hcrs.to_wkt(),
+                "geotransform": list(gt), "width": ds.RasterXSize, "height": ds.RasterYSize,
+                "band_type": gdal.GetDataTypeName(band.DataType),
+                "nodata": str(band.GetNoDataValue()), "band_unit": band.GetUnitType(),
+                "vertical_confirmation": confirmation, "dataset_metadata": ds.GetMetadata()}
+        if correction:
+            info["band_unit_correction"] = correction
     return info, hcrs, datum
 
 
