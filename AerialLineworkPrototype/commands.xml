@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<KeyinTree xmlns="http://www.bentley.com/schemas/1.0/MicroStation/AddIn/KeyinTree.xsd">
+  <RootKeyinTable ID="root">
+    <Keyword SubtableRef="Actions" CommandWord="AERIALTRACE">
+      <Options Required="true" />
+    </Keyword>
+  </RootKeyinTable>
+  <SubKeyinTables>
+    <KeyinTable ID="Actions">
+      <Keyword CommandWord="DRAW" />
+      <Keyword CommandWord="SHAPE" />
+      <Keyword CommandWord="REVIEW" />
+    </KeyinTable>
+  </SubKeyinTables>
+  <KeyinHandlers>
+    <KeyinHandler Keyin="AERIALTRACE DRAW" Function="AerialLinework.Keyins.Draw" />
+    <KeyinHandler Keyin="AERIALTRACE SHAPE" Function="AerialLinework.Keyins.Shape" />
+    <KeyinHandler Keyin="AERIALTRACE REVIEW" Function="AerialLinework.Keyins.Review" />
+  </KeyinHandlers>
+</KeyinTree>

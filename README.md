@@ -29,6 +29,23 @@ the OpenRoads-native annotation tools.
 5. Bind frequent commands to function keys via **Workspace → Function
    Keys** for one-keystroke access.
 
+## Building an MVBA through Bentley's automation API
+
+Use the direct Bentley COM API from **Windows PowerShell 5.1** when OpenRoads is already open. This route works without desktop control. Run it in the same interactive Windows session as OpenRoads. A shell sandbox running under a different identity may be unable to see the active COM object and may require approved access to the desktop session.
+
+```powershell
+$ord = [Runtime.InteropServices.Marshal]::GetActiveObject('MicroStationDGN.Application')
+$ord.Version
+$vbe = $ord.VBE
+foreach ($project in $vbe.VBProjects) { $project.Name }
+```
+
+Verify the OpenRoads version, then create or load a separate VBA project and identify it by its exact `.mvba` path. Send `VBA CREATE "<absolute path>"` through `$ord.CadInputQueue.SendKeyin(...)` and check `VBProjects` before importing. In OpenRoads 2023, if that command produces no project, make a disposable copy of a known workspace MVBA, load the copy with `VBA LOAD`, confirm its exact path, and replace only the copied project's components. Check the copied project's references before building.
+
+Import `.bas` and `.cls` files with Windows CRLF line endings through `$project.VBComponents.Import(...)`. Activate an imported component and verify `$vbe.ActiveVBProject.FileName`. Bentley's Debug compile command is `$vbe.CommandBars.FindControl(1, 578)`. Its caption may contain a mnemonic ampersand, as in `Compi&le`. Verify that the command becomes disabled after compiling, then save the target project and check `$project.Saved`, the output file, and the expected components. If you compiled in a disposable copy, unload it before copying the saved binary into the project folder. Test macro execution separately with a disposable DGN.
+
+Keep this workflow offline. Leave the active drawing, other VBA projects, and existing C# add-ins in place. If COM cannot see the intended session, check the session and permissions before trying to launch or restart OpenRoads.
+
 ## Adding a VBA macro to a ribbon button (ORD / ProjectWise)
 
 You can add a custom ribbon button that **loads a VBA project when clicked and then runs its macro**. This is useful when switching between ProjectWise managed workspaces, where VBA autoload configuration may not persist or may interfere with workspace compilation.
