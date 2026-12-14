@@ -78,11 +78,17 @@ Public Sub SetAerialAoi(ByRef points() As Point3d)
         xy(i) = "[" & Number(points(i).X) & "," & Number(points(i).Y) & "]"
     Next i
     mBoundary = "[" & Join(xy, ",") & "]"
-    ShowPrompt "AOI captured. Run AerialLineworkMain.TraceReview to choose the aerial and trace."
+End Sub
+
+Public Sub FinishAerialAoi()
+    ' Queue review after Bentley exits the locate/primitive event callback.
+    CommandState.StartDefaultCommand
+    ShowPrompt "AOI captured. Opening aerial trace setup."
+    CadInputQueue.SendKeyin "VBA RUN [AerialLineworkPrototype]AerialLineworkMain.TraceReview"
 End Sub
 
 Public Sub TraceReview()
-    Dim fs As Object, shell As Object, job As String, image As String, python As String
+    Dim fs As Object, shell As Object, job As String, images As String, python As String
     Dim script As String, epsg As String, suggested As String, result As Long, context As String
     Dim failure As String
     If mBusy Then Exit Sub
@@ -90,11 +96,8 @@ Public Sub TraceReview()
     CheckAoiContext
     Demand Len(mBoundary) > 0, "Run Main and capture an AOI first."
     Set fs = CreateObject("Scripting.FileSystemObject")
-    image = ChooseImage(fs)
-    If Len(image) = 0 Then Exit Sub
-    Demand LocalFile(fs, image), "Choose a GeoTIFF on a local fixed drive."
-    Demand LCase$(fs.GetExtensionName(image)) = "tif" Or LCase$(fs.GetExtensionName(image)) = "tiff", _
-           "Choose an RGB GeoTIFF (.tif or .tiff)."
+    images = AttachedAerials(fs)
+    Demand images <> "[]", "Raster Manager has no readable local GeoTIFF attachment. Attach a local RGB GeoTIFF and retry."
     suggested = GcsValue("Source")
     If UCase$(Left$(suggested, 5)) = "EPSG:" Then suggested = Mid$(suggested, 6) Else suggested = ""
     epsg = Trim$(InputBox("Enter the projected EPSG code for the DGN model XY grid." & vbCrLf & _
@@ -112,7 +115,7 @@ Public Sub TraceReview()
     job = fs.BuildPath(fs.GetSpecialFolder(2), "AerialLineworkPrototype-" & fs.GetTempName)
     fs.CreateFolder job
     context = ModelContext()
-    WriteRequest job & "\request.json", "{""image"":" & JsonString(image) & ",""epsg"":" & JsonString(epsg) & _
+    WriteRequest job & "\request.json", "{""images"":" & images & ",""epsg"":" & JsonString(epsg) & _
                   ",""metres_per_unit"":" & Number(MetresPerUnit()) & ",""aoi"":" & mBoundary & "}"
     mBusy = True
     result = shell.Run(Quoted(python) & " " & Quoted(script) & " " & Quoted(job), 1, True)
@@ -137,32 +140,28 @@ Failed:
     Resume CleanUp
 End Sub
 
-Private Function ChooseImage(ByVal fs As Object) As String
-    Dim images As New Collection, raster As Raster, candidate As String, menu As String
-    Dim choice As String, i As Long
+Private Function AttachedAerials(ByVal fs As Object) As String
+    Dim seen As Object, raster As Raster, candidate As String, result As String
+    Set seen = CreateObject("Scripting.Dictionary")
+    seen.CompareMode = vbTextCompare
     For Each raster In RasterManager.Rasters
-        candidate = ""
-        On Error Resume Next
-        candidate = raster.RasterInformation.Name
-        On Error GoTo 0
-        candidate = RasterPath(fs, candidate)
-        If Len(candidate) > 0 And images.Count < 8 Then images.Add candidate
+        candidate = ResolveRaster(fs, raster)
+        If Len(candidate) > 0 And Not seen.Exists(candidate) Then
+            seen.Add candidate, True
+            If Len(result) > 0 Then result = result & ","
+            result = result & JsonString(candidate)
+        End If
     Next raster
-    For i = 1 To images.Count
-        menu = menu & vbCrLf & CStr(i) & ". " & Left$(fs.GetFileName(images(i)), 48)
-    Next i
-    If Len(menu) > 0 Then
-        choice = Trim$(InputBox("Choose an attached local GeoTIFF by number, or enter its full path." & menu, _
-                               "Source aerial", "1"))
-    Else
-        choice = Trim$(InputBox("Enter the full path to a local georeferenced RGB GeoTIFF.", "Source aerial"))
-    End If
-    If Len(choice) = 1 And choice Like "[1-8]" Then
-        Demand CLng(choice) <= images.Count, "Choose a number from the attached raster list."
-        ChooseImage = images(CLng(choice))
-    Else
-        ChooseImage = choice
-    End If
+    AttachedAerials = "[" & result & "]"
+End Function
+
+Private Function ResolveRaster(ByVal fs As Object, ByVal raster As Raster) As String
+    Dim info As RasterInformation
+    On Error Resume Next
+    Set info = raster.RasterInformation
+    ResolveRaster = RasterPath(fs, info.FileNameExploded)
+    If Len(ResolveRaster) = 0 Then ResolveRaster = RasterPath(fs, info.FullName)
+    If Len(ResolveRaster) = 0 Then ResolveRaster = RasterPath(fs, info.Name)
 End Function
 
 Private Function RasterPath(ByVal fs As Object, ByVal candidate As String) As String

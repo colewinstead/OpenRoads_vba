@@ -18,7 +18,6 @@ Private Sub IPrimitiveCommandEvents_Start()
     ShowCommand "Aerial Linework - Draw AOI"
     ShowPrompt "Data point places a corner. Reset finishes after three corners."
     CommandState.EnableAccuSnap
-    CommandState.StartDynamics
 End Sub
 
 Private Sub IPrimitiveCommandEvents_DataPoint(Point As Point3d, ByVal View As View)
@@ -34,6 +33,7 @@ Private Sub IPrimitiveCommandEvents_DataPoint(Point As Point3d, ByVal View As Vi
     End If
     mVertices(mCount) = Point
     mCount = mCount + 1
+    If mCount = 1 Then CommandState.StartDynamics
     Exit Sub
 Failed:
     ShowPrompt Err.Description
@@ -57,8 +57,12 @@ End Sub
 
 Private Sub IPrimitiveCommandEvents_Reset()
     On Error GoTo Failed
-    If mCount >= 3 Then SetAerialAoi mVertices
-    CommandState.StartDefaultCommand
+    If mCount >= 3 Then
+        SetAerialAoi mVertices
+        FinishAerialAoi
+    Else
+        CommandState.StartDefaultCommand
+    End If
     Exit Sub
 Failed:
     ShowPrompt Err.Description
@@ -92,7 +96,7 @@ Private Sub ILocateCommandEvents_Accept(ByVal Element As Element, Point As Point
            And Not Element.ModelReference.IsAttachment, "Choose a simple closed shape in the active model."
     vertices = Element.AsVertexList.GetVertices
     SetAerialAoi vertices
-    CommandState.StartDefaultCommand
+    FinishAerialAoi
     Exit Sub
 Failed:
     ShowPrompt Err.Description

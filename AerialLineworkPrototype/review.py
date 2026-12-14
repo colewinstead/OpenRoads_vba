@@ -4,11 +4,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 COLORS = {'PAVEMENT': '#51e2ff', 'CURB': '#ffbd45', 'SIDEWALK': '#9bf58b'}
 
 
-def trace(job):
+def trace(job, cancelled=None):
     config = Path(os.environ['LOCALAPPDATA']) / 'USGSTerrainDownloaderConfig'
     settings = json.loads((config / 'runtime-environment.json').read_text(encoding='utf-8-sig'))
     python = (config / 'runtime-python.txt').read_text(encoding='utf-8-sig').strip()
@@ -18,11 +20,22 @@ def trace(job):
             env[key] = settings[key]
     env['PATH'] = settings.get('PATH_prepend', '') + os.pathsep + env['PATH']
     env['PROJ_NETWORK'] = 'OFF'
-    result = subprocess.run([python, str(Path(__file__).with_name('trace.py')), str(job)],
-                            env=env, cwd=job, capture_output=True, text=True,
-                            encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode:
-        raise RuntimeError((result.stderr or result.stdout or 'The trace worker exited early.').strip())
+    with subprocess.Popen([python, str(Path(__file__).with_name('trace.py')), str(job)], env=env, cwd=job,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
+                          creationflags=subprocess.CREATE_NO_WINDOW) as process:
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                process.terminate()
+                process.communicate()
+                return False
+            try:
+                stdout, stderr = process.communicate(timeout=0.25 if cancelled is not None else None)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode:
+            raise RuntimeError((stderr or stdout or 'The trace worker exited early.').strip())
+    return True
 
 
 def write_approved(path, candidates, approved):
@@ -33,6 +46,34 @@ def write_approved(path, candidates, approved):
             coordinates = '\t'.join(format(value, '.17g') for pair in line['xy'] for value in pair)
             output.write(f"{line['kind']}\t{coordinates}\r\n")
     pending.replace(path)
+
+
+def trace_with_progress(job):
+    import tkinter as tk
+    from tkinter import ttk
+
+    root = tk.Tk()
+    root.title('Aerial Linework Prototype')
+    root.resizable(False, False)
+    cancelled = Event()
+    root.protocol('WM_DELETE_WINDOW', cancelled.set)
+    ttk.Label(root, text='Tracing your AOI from the attached aerial…', padding=(20, 16, 20, 8)).pack()
+    bar = ttk.Progressbar(root, mode='indeterminate', length=300)
+    bar.pack(padx=20, pady=(0, 18))
+    ttk.Button(root, text='Cancel', command=cancelled.set).pack(pady=(0, 14))
+    bar.start(13)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(trace, job, cancelled)
+
+        def poll():
+            if task.done():
+                root.destroy()
+            else:
+                root.after(150, poll)
+
+        root.after(150, poll)
+        root.mainloop()
+        return task.result() and not cancelled.is_set()
 
 
 class Review:
@@ -59,7 +100,8 @@ class Review:
         self.status = tk.StringVar()
         message = 'Select a line in the image or list. Accept, reject, or change its feature type.'
         ttk.Label(self.root, text=message, padding=10).pack(anchor='w')
-        ttk.Label(self.root, text=f"Source pixel size {data['pixel_m']:.2f} m  |  Wheel to zoom, right-drag to pan",
+        source = f"{data['image_name']}  |  AOI coverage {data['usable_coverage']:.1%}  |  " if 'image_name' in data else ''
+        ttk.Label(self.root, text=f"{source}Pixel size {data['pixel_m']:.2f} m  |  Wheel to zoom, right-drag to pan",
                   padding=(10, 0, 10, 8)).pack(anchor='w')
         body = ttk.Frame(self.root, padding=(10, 0, 10, 0))
         body.pack(fill='both', expand=True)
@@ -112,6 +154,9 @@ class Review:
         i = self.selected()
         if i is not None:
             if accepted:
+                if i not in self.approved and len(self.approved) >= 1500:
+                    self.status.set('This DGN write can include up to 1,500 approved lines.')
+                    return
                 self.approved.add(i)
                 self.rejected.discard(i)
             else:
@@ -185,7 +230,8 @@ class Review:
 if __name__ == '__main__':
     folder = Path(sys.argv[1]).resolve()
     try:
-        trace(folder)
+        if not trace_with_progress(folder):
+            sys.exit(2)
         Review(folder).root.mainloop()
         sys.exit(0 if (folder / 'approved.tsv').is_file() else 2)
     except Exception as error:

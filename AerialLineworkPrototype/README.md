@@ -22,8 +22,9 @@ MDL LOAD AerialTrace
 
 - The add-in lists eligible file-backed Raster Manager attachments that resolve to a local 8-bit RGB GeoTIFF. If the attachment uses a path OpenRoads can resolve but the add-in can't, browse to the fully available local file. Web imagery and online-only files require a local GeoTIFF first.
 - The prototype uses the GeoTIFF's embedded affine georeference and projected CRS. Use imagery whose source positioning agrees with its DGN display. Raster Manager can store distinct attachment placement overrides, including warping and resizing. [Bentley Raster Manager overview](https://docs.bentley.com/LiveContent/web/MicroStation-v2024.0.2/Help/en/topics/122992/GUID-BBC86037-18CF-F253-204B-95CFE1F42C77.html)
-- The detector uses experimental RGB, width, and adjacency rules. Its curb candidates follow narrow bright features near pavement and may include both sides of the same feature. It can miss partly obscured or low-contrast features and can confuse similar surfaces. Start with one block and compare against recognizable features in the DGN.
-- The GIS worker uses the local runtime in `%LOCALAPPDATA%\USGSTerrainDownloaderConfig` and needs GDAL, NumPy, SciPy, and Pillow. The desktop review Python needs Tk and Pillow. The setup dialog defaults to a detected `pythonw.exe` under your local Python installation when available.
+- The detector uses experimental surface continuity, width, texture, and adjacency rules. It suppresses interior lane paint and enclosed vehicle-size holes. Curb candidates require a narrow bright feature along the outside of pavement. The linework receives a light smoothing pass limited to at most one source pixel of movement per point, while keeping line ends and distinct corners on long adjoining runs. It can still confuse sidewalks with other narrow bright surfaces or miss partly obscured features.
+- Large AOIs are traced at native image resolution in overlapping processing tiles. The review background is downsampled for display. Matching line endpoints are joined across tile boundaries before review.
+- The GIS worker uses the local runtime in `%LOCALAPPDATA%\USGSTerrainDownloaderConfig` and needs GDAL, NumPy, SciPy, Shapely 2, and Pillow. The desktop review Python needs Tk and Pillow. The setup dialog defaults to a detected `pythonw.exe` under your local Python installation when available.
 
 ## VBA option
 
@@ -32,10 +33,9 @@ MDL LOAD AerialTrace
 ```text
 VBA LOAD "C:\Users\cwinstead\OneDrive - Stantec\1Projects\VBA's\AerialLineworkPrototype\AerialLineworkPrototype.mvba"
 VBA RUN [AerialLineworkPrototype]AerialLineworkMain.Main
-VBA RUN [AerialLineworkPrototype]AerialLineworkMain.TraceReview
 ```
 
-`Main` prompts you to draw a polygon or identify an existing closed shape. Run `TraceReview` after capturing the AOI. The `.bas` and `.cls` files are the source for the MVBA. Both hosts use the same offline tracer and desktop review window.
+`Main` prompts you to draw a polygon or identify an existing closed shape. When drawing, place at least three corners and press Reset to finish. When picking an existing shape, identify it and accept Bentley's locate prompt. After the coordinate confirmation, the VBA uses the attached local GeoTIFF with the largest footprint overlap. If two footprints cover the same amount, it prefers the finer source. Review shows the selected file and the percentage of the AOI covered by usable imagery from that file. For an AOI spanning multiple tiles, trace each tile's area separately. You can reopen the setup for the captured AOI with `VBA RUN [AerialLineworkPrototype]AerialLineworkMain.TraceReview`. Both hosts use the same offline tracer and desktop review window.
 
 ## Verification
 
