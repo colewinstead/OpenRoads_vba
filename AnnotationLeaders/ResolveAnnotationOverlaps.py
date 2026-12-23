@@ -255,11 +255,12 @@ def overdrawn_stem(old_start, old_tip, new_start, elbow, tolerance):
 
 
 def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components,
-                  leader_only, signatures, units_per_master):
+                  leader_only, signatures, units_per_master, confirmed_bends=None):
     candidates = {}
+    point_matches = {}
     straight = {}
     bent = {}
-    bends_by_geometry = {}
+    bends_by_geometry = dict(confirmed_bends or {})
     for element_id, points in paths.items():
         owners = [(key, start) for key, (box, _) in labels.items()
                   if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
@@ -345,16 +346,17 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
         ]
         numeric_owner = None
         if line_id in leader_only and not cell_replacements:
-            # A line-only cell has no text of its own to identify an owner.
-            # Match its original point to exactly one printed offset/elevation
-            # pair, and require an existing centered replacement for that label.
+            # Use a unique printed point before a bend exists, too. The move
+            # will start the replacement at the actual old leader's origin.
             point_owners = [key for key, signature in signatures.items()
-                            if plotted_point_matches(signature, start[0], start[1], units_per_master)]
+                            if key in labels and plotted_point_matches(signature, start[0], start[1], units_per_master)]
             if len(point_owners) == 1:
-                numeric_owner = point_owners[0]
-                if start[1] < labels[numeric_owner][0][1] - root_tolerance:
-                    numeric_bends = [(bend_id, key, root) for bend_id, (key, root) in bent.items()
-                                     if key == numeric_owner]
+                key = point_owners[0]
+                if start[1] < labels[key][0][1] - root_tolerance:
+                    numeric_owner = key
+                    point_matches.setdefault(key, []).append((line_id, start))
+                    numeric_bends = [(bend_id, owner, root) for bend_id, (owner, root) in bent.items()
+                                     if owner == key]
                     if len(numeric_bends) == 1:
                         replacements = numeric_bends
                     elif len(numeric_bends) > 1:
@@ -386,17 +388,17 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
         cleanup.add(line_id)
 
     matched = {}
-    for key, matches in candidates.items():
+    for key in candidates.keys() | point_matches.keys() | retained_bends.keys():
         if key in retained_bends:
             matched[key] = retained_bends[key]
             continue
-        options = [match for match in matches if match[0] not in cleanup]
+        options = [match for match in candidates.get(key, ()) if match[0] not in cleanup]
         owned = [match for match in options
                  if match[0] in components and components[match[0]][0] == key]
-        if len(owned) == 1:
-            matched[key] = owned[0]
-        elif not owned and len(options) == 1:
-            matched[key] = options[0]
+        printed = [match for match in point_matches.get(key, ()) if match[0] not in cleanup]
+        preferred = owned or printed or options
+        if len(preferred) == 1:
+            matched[key] = preferred[0]
     # Diagnostic only. A visible straight segment can still be a legitimate
     # original leader, so these candidates are not classified as redundant.
     matched_ids = {match[0] for key, match in matched.items() if key in editable} | cleanup
@@ -436,7 +438,7 @@ def leader_path(line, kind, *, include_locked=False):
 
 
 def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
-                     tip_tolerance, root_tolerance, signatures, units_per_master):
+                     tip_tolerance, root_tolerance, signatures, units_per_master, confirmed_bends=None):
     paths = {}
     components = {}
     leader_only = set()
@@ -470,7 +472,7 @@ def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
                         components[key] = key
                 child = child.ToNext()
     return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components,
-                         leader_only, signatures, units_per_master)
+                         leader_only, signatures, units_per_master, confirmed_bends)
 
 
 def remove_line_component(cell, ordinal, model_ref, *, allow_empty=False):
@@ -567,6 +569,12 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
         raise
     if old_key is not None and not embedded_here:
         remove_old_leader(model_ref, old_key)
+    # Return the saved leader ID and its exact authored stem. This run
+    # already knows which annotation owns it, even if the curve reader
+    # cannot reconstruct the stored line string on this ORD build.
+    root = (start.x, start.y, start.z)
+    elbow = (start.x, start.y + rise, start.z)
+    return leader.GetElementId(), (element_id, root, elbow)
 
 
 def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None, value_tolerance=0, old_leader_level=""):
@@ -691,11 +699,15 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         return "Preview only. No elements changed.\n" + summary
 
     completed = 0
+    confirmed_bends = {}
     for element_id, dx, box in moves:
         try:
-            add_move_with_leader(model_ref, element_id, dx, box, leader.GetLevelId(), rise, old_leaders.get(element_id))
+            leader_id, confirmed = add_move_with_leader(
+                model_ref, element_id, dx, box, leader.GetLevelId(), rise, old_leaders.get(element_id))
         except Exception as error:
             raise RuntimeError(f"Stopped after {completed} completed moves. No duplicate callouts were deleted. {error}") from error
+        confirmed_bends[leader_id] = confirmed
+        remaining[element_id] = (box, remaining[element_id][1])
         completed += 1
 
     deleted = 0
@@ -717,6 +729,25 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         except RuntimeError as error:
             raise RuntimeError(f"Cleaned up {cleaned} leftover leaders. {error}") from error
         cleaned += 1
+
+    if confirmed_bends:
+        # Re-scan the model after the new bends exist and earlier deletions
+        # have settled. This also refreshes cell child indices before edits.
+        _, newly_matched, _ = find_old_leaders(
+            model_ref, model, remaining, anchors, set(), leader_levels,
+            LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
+            LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
+            signatures, uor_per_master, confirmed_bends,
+        )
+        counts = Counter(key[0] for key in newly_matched if isinstance(key, tuple))
+        for line_id in newly_matched:
+            if isinstance(line_id, tuple) and counts[line_id[0]] != 1:
+                continue
+            try:
+                remove_old_leader(model_ref, line_id)
+            except RuntimeError as error:
+                raise RuntimeError(f"Cleaned up {cleaned} leftover leaders. {error}") from error
+            cleaned += 1
     return (summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
             + f"\nLeftover vertical leaders deleted: {cleaned}")
 
