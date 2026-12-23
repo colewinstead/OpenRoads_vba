@@ -1,5 +1,6 @@
 """Move overlapping cross-section callouts and add bent leaders in ORD."""
 
+from collections import Counter
 from decimal import Decimal
 from math import hypot, isfinite
 import re
@@ -219,7 +220,7 @@ def same_leader_root(first, second, tolerance):
     return hypot(first[0] - second[0], first[1] - second[1]) <= tolerance
 
 
-def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance):
+def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components):
     candidates = {}
     straight = {}
     bent = {}
@@ -227,6 +228,8 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
         owners = [(key, start) for key, (box, _) in labels.items()
                   if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
         if len(points) == 2:
+            if element_id in components and components[element_id][0] in labels:
+                owners = [owner for owner in owners if owner[0] == components[element_id][0]]
             start, tip = sorted(points, key=lambda point: point[1])
             if abs(start[0] - tip[0]) > root_tolerance or tip[1] <= start[1]:
                 continue
@@ -253,38 +256,99 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
                         if same_leader_root(start, root, root_tolerance)]
         if len(replacements) == 1:
             key, _ = replacements[0]
-            if key not in editable and (not owners or owners == {key}):
+            parent = components[line_id][0] if line_id in components else None
+            if (key not in editable and (not owners or owners == {key})
+                    and (parent not in labels or parent == key)):
                 cleanup.add(line_id)
     return ({key: matches[0] for key, matches in candidates.items()
-             if len(matches) == 1 and matches[0][0] not in cleanup}, sorted(cleanup))
+             if len(matches) == 1 and matches[0][0] not in cleanup}, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)))
+
+
+def leader_path(line, kind):
+    if ElementPropertiesGetter.GetLocked(line):
+        return None
+    curve = ICurvePathQuery.ElementToCurveVector(line)
+    if curve is None or len(curve) != 1:
+        return None
+    if kind == MSElementTypes.eLINE_STRING_ELM:
+        vertices = curve[0].GetLineString()
+        if vertices is None or len(vertices) != 3:
+            return None
+    else:
+        start, end = DPoint3d(), DPoint3d()
+        if not curve.GetStartEnd(start, end):
+            return None
+        vertices = (start, end)
+    return tuple((v.x, v.y, v.z) for v in vertices)
 
 
 def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
                      tip_tolerance, root_tolerance):
     paths = {}
+    components = {}
+    line_types = (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM)
     for ref in model.GetGraphicElements() or ():
         kind = ref.GetElementType()
-        if kind not in (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM):
-            continue
-        if ref.GetLevel() not in level_ids:
-            continue
-        line = EditElementHandle(ref, model_ref)
-        if ElementPropertiesGetter.GetLocked(line):
-            continue
-        curve = ICurvePathQuery.ElementToCurveVector(line)
-        if curve is None or len(curve) != 1:
-            continue
-        if kind == MSElementTypes.eLINE_STRING_ELM:
-            vertices = curve[0].GetLineString()
-            if vertices is None or len(vertices) != 3:
+        if kind in line_types and ref.GetLevel() in level_ids:
+            line = EditElementHandle(ref, model_ref)
+            path = leader_path(line, kind)
+            if path:
+                paths[line.GetElementId()] = path
+        elif kind == MSElementTypes.eCELL_HEADER_ELM:
+            cell = EditElementHandle(ref, model_ref)
+            if ElementPropertiesGetter.GetLocked(cell):
                 continue
-        else:
-            start, end = DPoint3d(), DPoint3d()
-            if not curve.GetStartEnd(start, end):
-                continue
-            vertices = (start, end)
-        paths[line.GetElementId()] = tuple((v.x, v.y, v.z) for v in vertices)
-    return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance)
+            parent_id = cell.GetElementId()
+            child = ChildElemIter(cell)
+            for ordinal in range(10000):
+                if not child.IsValid():
+                    break
+                if (child.GetElementType() == MSElementTypes.eLINE_ELM
+                        and ElementPropertiesGetter(child).GetLevel() in level_ids):
+                    path = leader_path(child, MSElementTypes.eLINE_ELM)
+                    if path:
+                        # Child IDs can be absent or reused. Use the parent
+                        # and child position as the key until the parent is written.
+                        key = (parent_id, ordinal)
+                        paths[key] = path
+                        components[key] = key
+                child = child.ToNext()
+    return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components)
+
+
+def remove_line_component(cell, ordinal, model_ref, *, allow_empty=False):
+    parent_descr = cell.GetElementDescr()
+    if parent_descr is None:
+        raise RuntimeError("ORD did not expose an editable annotation cell descriptor.")
+    component = parent_descr.h.firstElem
+    for _ in range(ordinal):
+        if component is None:
+            break
+        component = component.h.next
+    if component is None or component.el.ehdr.type != int(MSElementTypes.eLINE_ELM):
+        raise RuntimeError("The matched leader component changed since the scan.")
+    if ordinal == 0 and component.h.next is None:
+        if allow_empty:
+            # This parent contains only the original leader.
+            if cell.DeleteFromModel() != 0:
+                raise RuntimeError("ORD could not remove the leader-only annotation cell.")
+            return False
+        raise RuntimeError("Removing this leader would leave its annotation cell empty.")
+    component.RemoveElement()
+    parent_descr.Validate(model_ref, True)
+    return True
+
+
+def remove_old_leader(model_ref, key):
+    if isinstance(key, tuple):
+        parent_id, ordinal = key
+        cell = EditElementHandle(parent_id, model_ref)
+        old_ref = cell.GetElementRef()
+        if remove_line_component(cell, ordinal, model_ref, allow_empty=True):
+            if cell.ReplaceInModel(old_ref) != 0:
+                raise RuntimeError(f"Could not save annotation cell {parent_id} after removing its leader.")
+    elif EditElementHandle(key, model_ref).DeleteFromModel() != 0:
+        raise RuntimeError(f"Could not delete old leader {key}.")
 
 
 def set_by_level_symbology(properties):
@@ -316,6 +380,13 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
     if handler.ApplyTransform(element, TransformInfo(transform)) != 0:
         raise RuntimeError(f"Could not move element {element_id}.")
 
+    old_key = old_leader[0] if old_leader else None
+    embedded_here = isinstance(old_key, tuple) and old_key[0] == element_id
+    if embedded_here:
+        # Change the parent descriptor in memory. Persist it only after
+        # the replacement leader has been successfully created.
+        remove_line_component(element, old_key[1], model_ref)
+
     leader = EditElementHandle()
     if LineStringHandler.CreateLineStringElement(leader, None, points, False, model_ref) != 0:
         raise RuntimeError(f"Could not create leader for element {element_id}.")
@@ -337,8 +408,8 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
         if leader.DeleteFromModel() != 0:
             raise RuntimeError(f"Move failed and its leader could not be removed for {element_id}.")
         raise
-    if old_leader and EditElementHandle(old_leader[0], model_ref).DeleteFromModel() != 0:
-        raise RuntimeError(f"Callout {element_id} moved, but its old leader could not be deleted.")
+    if old_key is not None and not embedded_here:
+        remove_old_leader(model_ref, old_key)
 
 
 def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None, value_tolerance=0, old_leader_level=""):
@@ -427,11 +498,21 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
         LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
     ) if labels else ({}, [])
+    # Never use a stale sibling position after removing another child from
+    # the same parent. Leave a parent alone if multiple child edits were planned.
+    targets = [old_leaders[key][0] for key in editable if key in old_leaders] + cleanup
+    component_counts = Counter(target[0] for target in targets if isinstance(target, tuple))
+    old_leaders = {key: match for key, match in old_leaders.items()
+                   if not isinstance(match[0], tuple) or component_counts[match[0][0]] == 1}
+    cleanup = [key for key in cleanup if not isinstance(key, tuple) or component_counts[key[0]] == 1]
     planned_leaders = sum(key in old_leaders for key in editable) + len(cleanup)
+    embedded_removals = sum(isinstance(old_leaders[key][0], tuple)
+                            for key in editable if key in old_leaders)
+    embedded_removals += sum(isinstance(key, tuple) for key in cleanup)
     summary = (f"Callouts scanned: {len(labels)}\n"
                f"Duplicates planned for removal: {len(duplicates)}\n"
                f"Moves planned: {len(moves)}\n"
-               f"Old leaders matched for removal: {planned_leaders}\n"
+               f"Old leaders matched for removal: {planned_leaders} ({embedded_removals} inside cells)\n"
                f"Unresolved spacing conflicts: {unresolved}\n"
                f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
     if duplicate_distance is not None:
@@ -460,12 +541,16 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         deleted += 1
         if element_id in old_leaders:
             old_id, _ = old_leaders[element_id]
-            if EditElementHandle(old_id, model_ref).DeleteFromModel() != 0:
-                raise RuntimeError(f"Completed {completed} moves and deleted {deleted} duplicates. Old leader for {element_id} could not be removed.")
+            if not isinstance(old_id, tuple) or old_id[0] != element_id:
+                remove_old_leader(model_ref, old_id)
     cleaned = 0
-    for line_id in cleanup:
-        if EditElementHandle(line_id, model_ref).DeleteFromModel() != 0:
-            raise RuntimeError(f"Cleaned up {cleaned} leftover leaders before line {line_id} could not be removed.")
+    # Deleting a child shifts the positions of its following siblings.
+    for line_id in sorted(cleanup, key=lambda key: (isinstance(key, tuple),
+                                                    (key[0], -key[1]) if isinstance(key, tuple) else key)):
+        try:
+            remove_old_leader(model_ref, line_id)
+        except RuntimeError as error:
+            raise RuntimeError(f"Cleaned up {cleaned} leftover leaders. {error}") from error
         cleaned += 1
     return (summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
             + f"\nLeftover vertical leaders deleted: {cleaned}")
