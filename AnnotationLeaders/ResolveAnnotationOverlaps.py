@@ -323,8 +323,8 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
     return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)), unmatched
 
 
-def leader_path(line, kind):
-    if ElementPropertiesGetter.GetLocked(line):
+def leader_path(line, kind, *, include_locked=False):
+    if not include_locked and ElementPropertiesGetter.GetLocked(line):
         return None
     curve = ICurvePathQuery.ElementToCurveVector(line)
     if curve is None or len(curve) != 1:
@@ -622,6 +622,92 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             + f"\nLeftover vertical leaders deleted: {cleaned}")
 
 
+def inspect_selected_leaders():
+    from ntpath import basename
+
+    from MSPyDgnPlatform import ElementHandle
+    from MSPyDgnView import SelectionSetManager
+
+    selection = SelectionSetManager.GetManager()
+    count = selection.NumSelected()
+    if count == 0:
+        raise RuntimeError("Select a leftover old leader or its cell in ORD first.")
+    if count > 8:
+        raise RuntimeError("Select up to eight elements, including the leftover lines and their bent replacements.")
+    output = ["Resolve Annotation Overlaps — selection inspection (read-only)"]
+    active = ISessionMgr.GetActiveDgnModelRef()
+    active_model = active.GetDgnModel() if active is not None else None
+    line_types = (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM)
+    type_names = {line_types[0]: "Line", line_types[1]: "Line string",
+                  TEXT_TYPES[0]: "Text", TEXT_TYPES[1]: "Text node",
+                  CELL_TYPES[0]: "Cell", CELL_TYPES[1]: "Shared cell"}
+
+    def point_string(xyz, units_per_master):
+        return "(" + ", ".join(f"{value / units_per_master:.5f}" for value in xyz) + ")"
+
+    def describe(element, cache, units_per_master, prefix, depth, remaining):
+        if remaining[0] == 0:
+            return
+        remaining[0] -= 1
+        kind = element.GetElementType()
+        prop = ElementPropertiesGetter(element)
+        level_id = prop.GetLevel()
+        level = cache.GetLevel(level_id)
+        level_name = str(level.GetName()) if level.IsValid() else f"ID {level_id}"
+        ref = element.GetElementRef()
+        parent = ref.GetParentElementRef() if ref is not None else None
+        fields = f"{type_names.get(kind, str(kind))} ID {element.GetElementId()}, level {level_name}"
+        if parent is not None:
+            fields += f", parent ID {parent.GetElementId()}"
+        if ElementPropertiesGetter.GetLocked(element):
+            fields += ", locked"
+        output.append(prefix + fields)
+        if kind in line_types:
+            path = leader_path(element, kind, include_locked=True)
+            if path:
+                output.append(prefix + "  vertices: " + " -> ".join(
+                    point_string(point, units_per_master) for point in path))
+            else:
+                output.append(prefix + "  not represented as a supported two- or three-point leader")
+        if kind in CELL_TYPES and depth < 4:
+            child = ChildElemIter(element)
+            ordinal = 0
+            while child.IsValid() and remaining[0] > 0:
+                describe(child, cache, units_per_master, prefix + f"  child {ordinal}: ",
+                         depth + 1, remaining)
+                child = child.ToNext()
+                ordinal += 1
+
+    for index in range(count):
+        element = ElementHandle()
+        if selection.GetElement(index, element) != 0 or not element.IsValid():
+            output.append(f"Selection {index + 1}: ORD did not return a valid element.")
+            continue
+        model = element.DgnModel
+        if model is None:
+            output.append(f"Selection {index + 1}: no owning model.")
+            continue
+        dgn = model.GetDgnFile()
+        filename = str(dgn.GetFileName())
+        native = active_model is not None and (
+            filename.casefold(), model.GetModelId()
+        ) == (str(active_model.GetDgnFile().GetFileName()).casefold(), active_model.GetModelId())
+        output.append(f"Selection {index + 1}: {basename(filename)} / {model.GetModelName()} "
+                      f"({'active model' if native else 'different model or reference'})")
+        info = model.GetModelInfo()
+        status, units = info.StorageUnit.ConvertDistanceFrom(info.UorPerStorage, info.MasterUnit)
+        if status != 0 or not isfinite(units) or units <= 0:
+            units = 1.0
+            output.append("Coordinates in storage units.")
+        else:
+            output.append("Coordinates in drawing master units.")
+        remaining = [32]
+        describe(element, dgn.GetLevelCache(), units, "  ", 0, remaining)
+        if remaining[0] == 0:
+            output.append("  Further children omitted.")
+    return "\n".join(output)
+
+
 def show_dialog():
     import tkinter as tk
     from tkinter import messagebox, ttk
@@ -733,6 +819,31 @@ def show_dialog():
         except Exception as error:
             report.set(str(error))
 
+    def inspect_selection():
+        try:
+            details = inspect_selected_leaders()
+        except Exception as error:
+            report.set(f"Inspection unavailable: {error}")
+            return
+        window = tk.Toplevel(dialog)
+        window.title("Leader inspection")
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+        text = tk.Text(window, width=88, height=20, wrap="word", padx=8, pady=8)
+        text.grid(row=0, column=0, sticky="nsew")
+        text.insert("1.0", details)
+        text.configure(state="disabled")
+        scrollbar = ttk.Scrollbar(window, command=text.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        text.configure(yscrollcommand=scrollbar.set)
+
+        def copy_report():
+            dialog.clipboard_clear()
+            dialog.clipboard_append(details)
+            report.set("Inspection copied. Paste it into the chat.")
+
+        ttk.Button(window, text="Copy report", command=copy_report).grid(row=1, column=0, pady=8)
+
     closed = False
 
     def close():
@@ -740,6 +851,7 @@ def show_dialog():
         closed = True
         dialog.destroy()
 
+    ttk.Button(actions, text="Inspect selection", command=inspect_selection).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Close", command=close).pack(side="left")
