@@ -5,6 +5,7 @@ import MSPyBentley
 import MSPyBentleyGeom
 import MSPyECObjects
 from MSPyDgnPlatform import (
+    DgnModel,
     DgnModelType,
     EditElementHandle,
     ElementPropertiesGetter,
@@ -22,6 +23,17 @@ TRANSPARENCY = 0.40
 
 def is_at_target(properties):
     return abs(properties.GetTransparency() - TRANSPARENCY) < 0.002
+
+
+def load_model(dgn_file, model_id):
+    first, second = dgn_file.LoadRootModelById(model_id, True)
+    # ORD 2026 and the published binding return the pair in different orders.
+    if isinstance(first, DgnModel) or first is None:
+        return first, second
+    if isinstance(second, DgnModel) or second is None:
+        return second, first
+    raise TypeError(f"Unexpected model-load result: {type(first).__name__}, "
+                    f"{type(second).__name__}.")
 
 
 def dim_grids(dgn_file):
@@ -47,7 +59,7 @@ def dim_grids(dgn_file):
         if "+" not in name or "[sheet]" in name.casefold():
             continue
 
-        model, status = dgn_file.LoadRootModelById(item.GetModelId(), True)
+        model, status = load_model(dgn_file, item.GetModelId())
         if status != 0 or model is None:
             failed += 1
             first_problem = first_problem or f"Could not load {name} (status {status})."
