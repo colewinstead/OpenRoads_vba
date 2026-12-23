@@ -1,6 +1,6 @@
 """Move overlapping cross-section callouts and add bent leaders in ORD."""
 
-from math import isfinite
+from math import hypot, isfinite
 
 import MSPyBentley
 import MSPyBentleyGeom
@@ -15,7 +15,7 @@ from MSPyMstnPlatform import ISessionMgr, MessageCenter
 
 DEFAULT_ANNOTATION_LEVEL = "XS_P_FINISHED_GRADE_ELEV_TX"
 DEFAULT_VERTICAL_RISE = 2.0
-MAX_STEPS = 6
+DEFAULT_DUPLICATE_DISTANCE = 0.25
 
 TEXT_TYPES = (MSElementTypes.eTEXT_ELM, MSElementTypes.eTEXT_NODE_ELM)
 CELL_TYPES = (MSElementTypes.eCELL_HEADER_ELM, MSElementTypes.eSHARED_CELL_ELM)
@@ -46,18 +46,34 @@ def callout_bounds(element, level_id, identity):
         display = part.DisplayHandler
         if display is not None and display.CalcElementRange(part, rect, identity) == 0:
             boxes.append((rect.low.x, rect.low.y, rect.high.x, rect.high.y))
-    if not matches_level:
-        return False, None
-    if not boxes:
-        return True, None
+    if not matches_level or not boxes:
+        return matches_level, None
     return True, (min(box[0] for box in boxes), min(box[1] for box in boxes),
                   max(box[2] for box in boxes), max(box[3] for box in boxes))
-
 
 
 def overlaps(first, second, gap=0):
     return (first[0] < second[2] + gap and first[2] > second[0] - gap
             and first[1] < second[3] + gap and first[3] > second[1] - gap)
+
+
+def find_duplicates(labels, signatures, anchors, tolerance):
+    # Compare to retained callouts only. A chain of nearby points cannot
+    # turn into a duplicate of a distant callout.
+    retained = {}
+    duplicates = []
+    for key in sorted(signatures, key=lambda key: (not labels[key][1], key)):
+        signature = signatures[key]
+        x, y = anchors[key]
+        if not labels[key][1] and any(
+            overlaps(labels[key][0], labels[other][0])
+            and hypot(x - anchors[other][0], y - anchors[other][1]) <= tolerance
+            for other in retained.get(signature, ())
+        ):
+            duplicates.append(key)
+        else:
+            retained.setdefault(signature, []).append(key)
+    return duplicates
 
 
 def plan_moves(labels):
@@ -70,17 +86,21 @@ def plan_moves(labels):
     for key in ordered:
         box, locked = labels[key]
         if any(overlaps(box, occupied[other]) for other in placed):
-            height = max(1.0, box[3] - box[1])
-            gap = max(1.0, height * 0.25)
-            x_step = box[2] - box[0] + gap
-            y_step = box[3] - box[1] + gap
-            for dx, dy in candidate_offsets(x_step, y_step, locked):
-                shifted = (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
-                if any(overlaps(shifted, other_box, gap)
-                       for other, other_box in occupied.items() if other != key):
+            gap = max(1.0, (box[3] - box[1]) * 0.25)
+            # A horizontal move can only collide with a box in this Y band.
+            obstacles = [other_box for other, other_box in occupied.items()
+                         if other != key
+                         and box[1] < other_box[3] + gap
+                         and box[3] > other_box[1] - gap]
+            offsets = {offset for other_box in obstacles for offset in (
+                other_box[0] - gap - box[2], other_box[2] + gap - box[0]
+            )}
+            for dx in sorted(offsets, key=lambda offset: (abs(offset), offset > 0)) if not locked else ():
+                shifted = (box[0] + dx, box[1], box[2] + dx, box[3])
+                if any(overlaps(shifted, other_box, gap - 1e-6) for other_box in obstacles):
                     continue
                 occupied[key] = shifted
-                moves.append((key, dx, dy, shifted))
+                moves.append((key, dx, shifted))
                 break
             else:
                 unresolved += 1
@@ -88,13 +108,31 @@ def plan_moves(labels):
     return moves, unresolved
 
 
-def candidate_offsets(x_step, y_step, locked):
-    if locked:
-        return
-    for step in range(1, MAX_STEPS + 1):
-        for x, y in ((step, 0), (-step, 0), (step, step), (-step, step),
-                     (step, -step), (-step, -step)):
-            yield x * x_step, y * y_step
+def callout_origin(element):
+    display = element.DisplayHandler
+    if display is None:
+        return None
+    origin = DPoint3d()
+    display.GetSnapOrigin(element, origin)
+    return origin
+
+
+def read_callout_text(element, options, part_vector_type):
+    query = element.ITextQuery
+    if query is None:
+        return None
+    ids = part_vector_type()
+    query.GetTextPartIds(element, options, ids)
+    values = []
+    for part_id in ids:
+        block = query.GetTextPart(element, part_id)
+        if block is None:
+            return None
+        value = " ".join(str(block.ToString()).split())
+        if not value:
+            return None
+        values.append(value)
+    return tuple(values) or None
 
 
 def leader_vertices(x, y, box, rise):
@@ -109,20 +147,18 @@ def leader_vertices(x, y, box, rise):
     return (x, y), (x, elbow_y), (end_x, end_y)
 
 
-def add_move_with_leader(model_ref, element_id, dx, dy, box, leader_level, rise):
+def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise):
     element = EditElementHandle(element_id, model_ref)
     old_ref = element.GetElementRef()
-    display = element.DisplayHandler
-    if display is None:
+    start = callout_origin(element)
+    if start is None:
         raise RuntimeError(f"Element {element_id} has no display handler for its leader origin.")
-    start = DPoint3d()
-    display.GetSnapOrigin(element, start)
     points = DPoint3dArray()
     for x, y in leader_vertices(start.x, start.y, box, rise):
         points.append(DPoint3d(x, y, start.z))
 
     transform = Transform()
-    transform.InitFrom(DVec3d(dx, dy, 0))
+    transform.InitFrom(DVec3d(dx, 0, 0))
     handler = element.GetHandler(eMISSING_HANDLER_PERMISSION_Transform)
     if handler.ApplyTransform(element, TransformInfo(transform)) != 0:
         raise RuntimeError(f"Could not move element {element_id}.")
@@ -146,7 +182,7 @@ def add_move_with_leader(model_ref, element_id, dx, dy, box, leader_level, rise)
         raise
 
 
-def run(annotation_level, leader_level, rise_master_units, *, preview):
+def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None):
     model_ref = ISessionMgr.GetActiveDgnModelRef()
     if model_ref is None or model_ref.Is3d():
         raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
@@ -168,8 +204,21 @@ def run(annotation_level, leader_level, rise_master_units, *, preview):
 
     identity = Transform()
     identity.InitIdentity()
-    labels = {}
+    labels, signatures, anchors = {}, {}, {}
     skipped = 0
+    read_signature = None
+    if duplicate_distance is not None:
+        from MSPyDgnPlatform import ITextQueryOptions, TextPartIdVector
+
+        options = ITextQueryOptions()
+
+        def read_signature(part):
+            # Unreadable text can still be moved, but cannot be deleted as a duplicate.
+            try:
+                return read_callout_text(part, options, TextPartIdVector)
+            except (AttributeError, TypeError, RuntimeError):
+                return None
+
     for ref in model.GetGraphicElements() or ():
         if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES:
             continue
@@ -184,27 +233,55 @@ def run(annotation_level, leader_level, rise_master_units, *, preview):
         if box is None or box[2] <= box[0] or box[3] <= box[1]:
             skipped += 1
             continue
-        labels[element.GetElementId()] = (box, ElementPropertiesGetter.GetLocked(element))
+        key = element.GetElementId()
+        labels[key] = (box, ElementPropertiesGetter.GetLocked(element))
+        if read_signature:
+            try:
+                signature = tuple(read_signature(part) for part in text_parts(element))
+            except ValueError:
+                continue
+            if signature and all(signature):
+                anchor = callout_origin(element)
+                if anchor is not None and isfinite(anchor.x) and isfinite(anchor.y):
+                    signatures[key] = signature
+                    anchors[key] = (anchor.x, anchor.y)
 
-    moves, unresolved = plan_moves(labels)
+    duplicates = []
+    if duplicate_distance is not None:
+        duplicates = find_duplicates(labels, signatures, anchors, duplicate_distance * uor_per_master)
+    removed_ids = set(duplicates)
+    remaining = {key: entry for key, entry in labels.items() if key not in removed_ids}
+    moves, unresolved = plan_moves(remaining)
     summary = (f"Callouts scanned: {len(labels)}\n"
+               f"Duplicates planned for removal: {len(duplicates)}\n"
                f"Moves planned: {len(moves)}\n"
                f"Overlapping labels without a move: {unresolved}\n"
                f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
+    if duplicate_distance is not None:
+        summary += f"\nCallouts without verifiable duplicate text or origin: {len(labels) - len(signatures)}"
+    if duplicates:
+        summary += "\nFirst duplicate element IDs: " + ", ".join(map(str, duplicates[:10]))
     if preview:
         sample = ", ".join(str(move[0]) for move in moves[:10])
         if sample:
             summary += f"\nFirst planned element IDs: {sample}"
         return "Preview only. No elements changed.\n" + summary
 
+    deleted = 0
+    for element_id in duplicates:
+        duplicate = EditElementHandle(element_id, model_ref)
+        if duplicate.DeleteFromModel() != 0:
+            raise RuntimeError(f"Stopped after deleting {deleted} duplicates. Could not delete {element_id}.")
+        deleted += 1
+
     completed = 0
-    for element_id, dx, dy, box in moves:
+    for element_id, dx, box in moves:
         try:
-            add_move_with_leader(model_ref, element_id, dx, dy, box, leader.GetLevelId(), rise)
+            add_move_with_leader(model_ref, element_id, dx, box, leader.GetLevelId(), rise)
         except Exception as error:
-            raise RuntimeError(f"Stopped after {completed} completed moves. {error}") from error
+            raise RuntimeError(f"Stopped after deleting {deleted} duplicates and completing {completed} moves. {error}") from error
         completed += 1
-    return summary + f"\nLabels moved with leaders: {completed}"
+    return summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
 
 
 def show_dialog():
@@ -232,6 +309,8 @@ def show_dialog():
     annotation = tk.StringVar(dialog, DEFAULT_ANNOTATION_LEVEL)
     leader = tk.StringVar(dialog, "")
     rise = tk.StringVar(dialog, str(DEFAULT_VERTICAL_RISE))
+    remove_duplicates = tk.BooleanVar(dialog, False)
+    tolerance = tk.StringVar(dialog, str(DEFAULT_DUPLICATE_DISTANCE))
     report = tk.StringVar(dialog, "Preview counts the changes without editing the DGN.")
 
     ttk.Label(content, text="Annotation level").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
@@ -246,12 +325,20 @@ def show_dialog():
     ttk.Entry(distance, textvariable=rise, width=10).pack(side="left")
     ttk.Label(distance, text="drawing master units").pack(side="left", padx=(8, 0))
 
-    ttk.Separator(content).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 12))
+    ttk.Checkbutton(content, text="Remove overlapping duplicates with matching text",
+                    variable=remove_duplicates).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 2))
+    ttk.Label(content, text="Duplicate distance").grid(row=5, column=0, sticky="w", padx=(0, 12))
+    duplicate_options = ttk.Frame(content)
+    duplicate_options.grid(row=5, column=1, sticky="w")
+    ttk.Entry(duplicate_options, textvariable=tolerance, width=10).pack(side="left")
+    ttk.Label(duplicate_options, text="drawing master units").pack(side="left", padx=(8, 0))
+
+    ttk.Separator(content).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 12))
     ttk.Label(content, textvariable=report, justify="left", wraplength=480).grid(
-        row=5, column=0, columnspan=2, sticky="w", pady=(0, 12)
+        row=7, column=0, columnspan=2, sticky="w", pady=(0, 12)
     )
     actions = ttk.Frame(content)
-    actions.grid(row=6, column=0, columnspan=2, sticky="e")
+    actions.grid(row=8, column=0, columnspan=2, sticky="e")
 
     def execute(preview):
         annotation_name, leader_name = annotation.get().strip(), leader.get().strip()
@@ -262,6 +349,15 @@ def show_dialog():
         if not annotation_name or not isfinite(height) or height <= 0:
             report.set("Choose an annotation level and enter a positive vertical rise.")
             return
+        duplicate_distance = None
+        if remove_duplicates.get():
+            try:
+                duplicate_distance = float(tolerance.get().strip())
+            except ValueError:
+                duplicate_distance = -1
+            if not isfinite(duplicate_distance) or duplicate_distance < 0:
+                report.set("Enter a duplicate distance of zero or greater.")
+                return
         current = ISessionMgr.GetActiveDgnModelRef()
         if current is None:
             report.set("No active model. Close the dialog and reopen it from a 2D model.")
@@ -270,15 +366,19 @@ def show_dialog():
         if (str(current_model.GetDgnFile().GetFileName()), current_model.GetModelId()) != context:
             report.set("The active model changed. Close and reopen this dialog in the target model.")
             return
+        confirmation = "Move overlapping callouts left or right and add leaders in the active model?"
+        if duplicate_distance is not None:
+            confirmation += "\n\nMatching overlapping duplicates within the set distance will be deleted."
         if not preview and not messagebox.askokcancel(
-            "Apply changes", "Move overlapping callouts and add leaders in the active model?",
+            "Apply changes", confirmation,
             parent=dialog,
         ):
             return
         report.set("Scanning callouts…")
         dialog.update_idletasks()
         try:
-            report.set(run(annotation_name, leader_name, height, preview=preview))
+            report.set(run(annotation_name, leader_name, height, preview=preview,
+                           duplicate_distance=duplicate_distance))
         except Exception as error:
             report.set(str(error))
 
