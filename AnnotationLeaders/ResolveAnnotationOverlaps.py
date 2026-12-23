@@ -220,7 +220,26 @@ def same_leader_root(first, second, tolerance):
     return hypot(first[0] - second[0], first[1] - second[1]) <= tolerance
 
 
-def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components):
+def plotted_point_matches(signature, x, y, units_per_master):
+    # ORD point callouts show elevation and offset rounded separately.
+    # Only accept two purely numeric fields. Use their displayed precision,
+    # independently of the duplicate-deletion tolerance in the dialog.
+    fields = [field for part in signature for text in part for field in text.replace("−", "-").split()]
+    if len(fields) != 2 or any(NUMBER.fullmatch(field) is None for field in fields):
+        return False
+    values = [Decimal(field) for field in fields]
+    tolerances = [Decimal(5).scaleb(value.as_tuple().exponent - 1) for value in values]
+    # Whole numbers are valid but too coarsely rounded to identify a point.
+    if any(tolerance > Decimal("0.05") for tolerance in tolerances):
+        return False
+    coordinates = [Decimal(str(coord / units_per_master)) for coord in (x, y)]
+    return any(all(abs(coord - values[index]) <= tolerances[index]
+                   for coord, index in zip(coordinates, indices))
+               for indices in ((1, 0), (0, 1)))
+
+
+def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components,
+                  leader_only, signatures, units_per_master):
     candidates = {}
     straight = {}
     bent = {}
@@ -288,6 +307,22 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
             and (not owners or owners == {key})
             and (parent not in labels or parent == key)
         ]
+        numeric_owner = None
+        if line_id in leader_only and not cell_replacements:
+            # A line-only cell has no text of its own to identify an owner.
+            # Match its original point to exactly one printed offset/elevation
+            # pair, and require an existing centered replacement for that label.
+            point_owners = [key for key, signature in signatures.items()
+                            if plotted_point_matches(signature, start[0], start[1], units_per_master)]
+            if len(point_owners) == 1:
+                numeric_owner = point_owners[0]
+                if start[1] < labels[numeric_owner][0][1] - root_tolerance:
+                    numeric_bends = [(bend_id, key, root) for bend_id, (key, root) in bent.items()
+                                     if key == numeric_owner]
+                    if len(numeric_bends) == 1:
+                        replacements = numeric_bends
+                    elif len(numeric_bends) > 1:
+                        continue
         if len(replacements) != 1:
             continue
         bend_id, key, root = replacements[0]
@@ -298,7 +333,7 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
             # Its embedded predecessor can be removed after moving the cell.
             # Leave separate cells alone in this case to avoid claiming a
             # standalone competitor that's about to be edited.
-            if parent != key:
+            if parent != key and numeric_owner != key:
                 continue
             retained_bends[key] = (bend_id, root)
         cleanup.add(line_id)
@@ -319,7 +354,7 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
     # original leader, so these candidates are not classified as redundant.
     matched_ids = {match[0] for key, match in matched.items() if key in editable} | cleanup
     unmatched = sorted({parent for key, (parent, _) in components.items()
-                        if key in straight and key not in matched_ids and parent in labels})
+                        if key in straight and key not in matched_ids and (parent in labels or key in leader_only)})
     return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)), unmatched
 
 
@@ -342,9 +377,10 @@ def leader_path(line, kind, *, include_locked=False):
 
 
 def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
-                     tip_tolerance, root_tolerance):
+                     tip_tolerance, root_tolerance, signatures, units_per_master):
     paths = {}
     components = {}
+    leader_only = set()
     line_types = (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM)
     for ref in model.GetGraphicElements() or ():
         kind = ref.GetElementType()
@@ -361,6 +397,8 @@ def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
             child = ChildElemIter(cell)
             for ordinal in range(10000):
                 if not child.IsValid():
+                    if ordinal == 1 and (parent_id, 0) in components:
+                        leader_only.add((parent_id, 0))
                     break
                 if (child.GetElementType() == MSElementTypes.eLINE_ELM
                         and ElementPropertiesGetter(child).GetLevel() in level_ids):
@@ -372,7 +410,8 @@ def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
                         paths[key] = path
                         components[key] = key
                 child = child.ToNext()
-    return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components)
+    return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components,
+                         leader_only, signatures, units_per_master)
 
 
 def remove_line_component(cell, ordinal, model_ref, *, allow_empty=False):
@@ -502,18 +541,16 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     identity.InitIdentity()
     labels, signatures, anchors = {}, {}, {}
     skipped = 0
-    read_signature = None
-    if duplicate_distance is not None:
-        from MSPyDgnPlatform import ITextQueryOptions, TextPartIdVector
+    from MSPyDgnPlatform import ITextQueryOptions, TextPartIdVector
 
-        options = ITextQueryOptions()
+    options = ITextQueryOptions()
 
-        def read_signature(part):
-            # Unreadable text can still be moved, but cannot be deleted as a duplicate.
-            try:
-                return read_callout_text(part, options, TextPartIdVector)
-            except (AttributeError, TypeError, RuntimeError):
-                return None
+    def read_signature(part):
+        # If ORD cannot expose the text, leave it out of numeric matching.
+        try:
+            return read_callout_text(part, options, TextPartIdVector)
+        except (AttributeError, TypeError, RuntimeError):
+            return None
 
     for ref in model.GetGraphicElements() or ():
         if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES:
@@ -534,17 +571,16 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         anchor = callout_origin(element)
         if anchor is not None and isfinite(anchor.x) and isfinite(anchor.y):
             anchors[key] = (anchor.x, anchor.y)
-        if read_signature:
-            try:
-                signature = tuple(read_signature(part) for part in text_parts(element))
-            except ValueError:
-                continue
-            if signature and all(signature) and key in anchors:
-                signatures[key] = signature
+        try:
+            signature = tuple(read_signature(part) for part in text_parts(element))
+        except ValueError:
+            continue
+        if signature and all(signature):
+            signatures[key] = signature
 
     duplicates = []
     if duplicate_distance is not None:
-        duplicates = find_duplicates(labels, signatures, anchors,
+        duplicates = find_duplicates(labels, {key: text for key, text in signatures.items() if key in anchors}, anchors,
                                      duplicate_distance * uor_per_master,
                                      Decimal(str(value_tolerance)))
     removed_ids = set(duplicates)
@@ -556,6 +592,7 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         model_ref, model, labels, anchors, editable, leader_levels,
         LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
         LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
+        signatures, uor_per_master,
     ) if labels else ({}, [], [])
     # Never use a stale sibling position after removing another child from
     # the same parent. Leave a parent alone if multiple child edits were planned.
@@ -579,10 +616,13 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
                f"Unresolved spacing conflicts: {unresolved}\n"
                f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
     if duplicate_distance is not None:
-        summary += f"\nCallouts without verifiable duplicate text or origin: {len(labels) - len(signatures)}"
+        summary += f"\nCallouts without verifiable duplicate text or origin: {len(labels) - len(signatures.keys() & anchors.keys())}"
     if duplicates:
         summary += "\nFirst duplicate element IDs: " + ", ".join(map(str, duplicates[:10]))
     if preview:
+        if cleanup:
+            cleanup_ids = [key[0] if isinstance(key, tuple) else key for key in cleanup[:8]]
+            summary += "\nLeftover leader IDs to remove: " + ", ".join(map(str, cleanup_ids))
         if unmatched_cells:
             summary += (f"\nCells with vertical lines left in place: {len(unmatched_cells)}"
                         + " (first IDs: " + ", ".join(map(str, unmatched_cells[:6])) + ")")
