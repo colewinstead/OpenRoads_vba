@@ -112,8 +112,11 @@ def leader_vertices(x, y, box, rise):
 def add_move_with_leader(model_ref, element_id, dx, dy, box, leader_level, rise):
     element = EditElementHandle(element_id, model_ref)
     old_ref = element.GetElementRef()
+    display = element.DisplayHandler
+    if display is None:
+        raise RuntimeError(f"Element {element_id} has no display handler for its leader origin.")
     start = DPoint3d()
-    element.GetHandler().GetSnapOrigin(element, start)
+    display.GetSnapOrigin(element, start)
     points = DPoint3dArray()
     for x, y in leader_vertices(start.x, start.y, box, rise):
         points.append(DPoint3d(x, y, start.z))
