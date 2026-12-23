@@ -236,7 +236,8 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
         raise RuntimeError(f"Could not create leader for element {element_id}.")
     properties = ElementPropertiesSetter()
     properties.SetLevel(leader_level)
-    properties.SetColor(COLOR_BYLEVEL)
+    # The constant is exported as signed, but SetColor takes a UInt32 color ID.
+    properties.SetColor(COLOR_BYLEVEL & 0xFFFFFFFF)
     properties.SetWeight(WEIGHT_BYLEVEL)
     properties.SetLinestyle(STYLE_BYLEVEL, None)
     properties.Apply(leader)
@@ -351,24 +352,24 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             summary += f"\nFirst planned element IDs: {sample}"
         return "Preview only. No elements changed.\n" + summary
 
-    deleted = 0
-    for element_id in duplicates:
-        duplicate = EditElementHandle(element_id, model_ref)
-        if duplicate.DeleteFromModel() != 0:
-            raise RuntimeError(f"Stopped after deleting {deleted} duplicates. Could not delete {element_id}.")
-        deleted += 1
-        if element_id in old_leaders:
-            old_id, _ = old_leaders[element_id]
-            if EditElementHandle(old_id, model_ref).DeleteFromModel() != 0:
-                raise RuntimeError(f"Callout {element_id} was deleted, but its old leader could not be removed.")
-
     completed = 0
     for element_id, dx, box in moves:
         try:
             add_move_with_leader(model_ref, element_id, dx, box, leader.GetLevelId(), rise, old_leaders.get(element_id))
         except Exception as error:
-            raise RuntimeError(f"Stopped after deleting {deleted} duplicates and completing {completed} moves. {error}") from error
+            raise RuntimeError(f"Stopped after {completed} completed moves. No duplicate callouts were deleted. {error}") from error
         completed += 1
+
+    deleted = 0
+    for element_id in duplicates:
+        duplicate = EditElementHandle(element_id, model_ref)
+        if duplicate.DeleteFromModel() != 0:
+            raise RuntimeError(f"Completed {completed} moves and deleted {deleted} duplicates. Could not delete {element_id}.")
+        deleted += 1
+        if element_id in old_leaders:
+            old_id, _ = old_leaders[element_id]
+            if EditElementHandle(old_id, model_ref).DeleteFromModel() != 0:
+                raise RuntimeError(f"Completed {completed} moves and deleted {deleted} duplicates. Old leader for {element_id} could not be removed.")
     return summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
 
 
