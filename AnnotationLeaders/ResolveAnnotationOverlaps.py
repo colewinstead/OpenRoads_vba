@@ -20,7 +20,9 @@ DEFAULT_ANNOTATION_LEVEL = "XS_P_FINISHED_GRADE_ELEV_TX"
 DEFAULT_VERTICAL_RISE = 2.0
 DEFAULT_DUPLICATE_DISTANCE = 0.25
 DEFAULT_VALUE_TOLERANCE = 0.05
-CALLOUT_GAP_METERS = 0.1524
+CALLOUT_GAP_METERS = 0.12192
+LEADER_TIP_TOLERANCE_METERS = 0.3048
+LEADER_ROOT_TOLERANCE_METERS = 0.003048
 NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))")
 
 TEXT_TYPES = (MSElementTypes.eTEXT_ELM, MSElementTypes.eTEXT_NODE_ELM)
@@ -98,43 +100,76 @@ def find_duplicates(labels, signatures, anchors, tolerance, value_tolerance):
     return duplicates
 
 
-def plan_moves(labels, gap):
-    # Locked labels take priority, then lower element IDs.
-    ordered = sorted(labels, key=lambda key: (not labels[key][1], key))
-    occupied = {key: labels[key][0] for key in ordered}
-    # Keep isolated and locked labels in place. A still-unplaced member of
-    # an overlap group can move later, so it need not force a wide detour.
-    free_to_move = {key for key in ordered if not labels[key][1]
-                    and any(other != key and overlaps(labels[key][0], labels[other][0])
-                            for other in ordered)}
-    initially_overlapping = free_to_move.copy()
-    placed = []
+def plan_moves(labels, gap, origins):
+    # Separate independent vertical bands. Within a band, preserve the
+    # source points' left-to-right order, even when the text already crosses.
+    bands = []
+    for key in sorted(labels, key=lambda key: labels[key][0][1]):
+        box, _ = labels[key]
+        if not bands or box[1] >= bands[-1][0]:
+            bands.append((box[3], [key]))
+        else:
+            top, keys = bands[-1]
+            keys.append(key)
+            bands[-1] = (max(top, box[3]), keys)
+
     moves = []
     unresolved = 0
-    for key in ordered:
-        box, locked = labels[key]
-        free_to_move.discard(key)
-        if any(overlaps(box, occupied[other], gap if key in initially_overlapping else 0)
-               for other in placed):
-            # A horizontal move can only collide with a box in this Y band.
-            obstacles = [other_box for other, other_box in occupied.items()
-                         if other != key and other not in free_to_move
-                         and box[1] < other_box[3] + gap
-                         and box[3] > other_box[1] - gap]
-            offsets = {offset for other_box in obstacles for offset in (
-                other_box[0] - gap - box[2], other_box[2] + gap - box[0]
-            )}
-            for dx in sorted(offsets, key=lambda offset: (abs(offset), offset > 0)) if not locked else ():
-                shifted = (box[0] + dx, box[1], box[2] + dx, box[3])
-                if any(overlaps(shifted, other_box, gap - 1e-6) for other_box in obstacles):
-                    continue
-                occupied[key] = shifted
-                moves.append((key, dx, shifted))
-                break
-            else:
-                unresolved += 1
-        placed.append(key)
+    for _, keys in bands:
+        order = sorted(keys, key=lambda key: (
+            origins[key][0] if key in origins else (labels[key][0][0] + labels[key][0][2]) / 2,
+            key,
+        ))
+        constraints = []
+        for position, left in enumerate(order):
+            a = labels[left][0]
+            for right in order[position + 1:]:
+                b = labels[right][0]
+                if a[1] < b[3] and b[1] < a[3]:
+                    constraints.append((left, right, a[2] + gap - b[0]))
+        if not any(required > 0 for _, _, required in constraints):
+            continue
+        shifts = pack_band(order, labels, constraints)
+        if shifts is None:
+            unresolved += sum(required > 0 for _, _, required in constraints)
+            continue
+        for key, dx in shifts.items():
+            if abs(dx) > 0.001:
+                box = labels[key][0]
+                moves.append((key, dx, (box[0] + dx, box[1], box[2] + dx, box[3])))
     return moves, unresolved
+
+
+def pack_band(order, labels, constraints):
+    # Project onto the pairwise clearance constraints, retaining the
+    # correction for each pair to minimize total squared displacement.
+    shifts = dict.fromkeys(order, 0.0)
+    movable = {key: int(not labels[key][1]) for key in order}
+    corrections = [0.0] * len(constraints)
+    for _ in range(600):
+        largest_step = 0.0
+        for i, (left, right, required) in enumerate(constraints):
+            weight = movable[left] + movable[right]
+            shortage = required - (shifts[right] - shifts[left])
+            if weight == 0:
+                if shortage > 0.001:
+                    return None
+                continue
+            correction = max(0.0, corrections[i] + shortage / weight)
+            step = correction - corrections[i]
+            corrections[i] = correction
+            shifts[left] -= step * movable[left]
+            shifts[right] += step * movable[right]
+            largest_step = max(largest_step, abs(step))
+        if largest_step < 0.0001:
+            break
+
+    # Leave this band alone if locked labels or numerical nonconvergence
+    # make the proposed layout violate the requested clearance.
+    if any(shifts[right] - shifts[left] < required - 0.001
+           for left, right, required in constraints):
+        return None
+    return shifts
 
 
 def callout_origin(element):
@@ -180,8 +215,53 @@ def old_leader_matches(points, box, tolerance):
     return None
 
 
-def find_old_leaders(model_ref, model, labels, level_ids, tolerance):
+def same_leader_root(first, second, tolerance):
+    return hypot(first[0] - second[0], first[1] - second[1]) <= tolerance
+
+
+def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance):
     candidates = {}
+    straight = {}
+    bent = {}
+    for element_id, points in paths.items():
+        owners = [(key, start) for key, (box, _) in labels.items()
+                  if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
+        if len(points) == 2:
+            start, tip = sorted(points, key=lambda point: point[1])
+            if abs(start[0] - tip[0]) > root_tolerance or tip[1] <= start[1]:
+                continue
+            by_root = [owner for owner in owners if owner[0] in origins
+                       and same_leader_root(start, origins[owner[0]], root_tolerance)]
+            if len(by_root) == 1:
+                owners = by_root
+            straight[element_id] = (start, {key for key, _ in owners})
+        if len(owners) != 1:
+            continue
+        key, start = owners[0]
+        candidates.setdefault(key, []).append((element_id, start))
+        if len(points) == 3:
+            tip = points[-1] if points[0] == start else points[0]
+            box = labels[key][0]
+            if hypot(tip[0] - (box[0] + box[2]) / 2, tip[1] - box[1]) <= root_tolerance:
+                bent[element_id] = (key, start)
+
+    # Already moved labels may have a bent replacement and a vertical line
+    # at the same original point. Keep any vertical with another plausible owner.
+    cleanup = set()
+    for line_id, (start, owners) in straight.items():
+        replacements = [(key, root) for key, root in bent.values()
+                        if same_leader_root(start, root, root_tolerance)]
+        if len(replacements) == 1:
+            key, _ = replacements[0]
+            if key not in editable and (not owners or owners == {key}):
+                cleanup.add(line_id)
+    return ({key: matches[0] for key, matches in candidates.items()
+             if len(matches) == 1 and matches[0][0] not in cleanup}, sorted(cleanup))
+
+
+def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
+                     tip_tolerance, root_tolerance):
+    paths = {}
     for ref in model.GetGraphicElements() or ():
         kind = ref.GetElementType()
         if kind not in (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM):
@@ -203,16 +283,8 @@ def find_old_leaders(model_ref, model, labels, level_ids, tolerance):
             if not curve.GetStartEnd(start, end):
                 continue
             vertices = (start, end)
-        points = tuple((v.x, v.y, v.z) for v in vertices)
-        owners = []
-        for key, (box, _) in labels.items():
-            anchor = old_leader_matches(points, box, tolerance)
-            if anchor is not None:
-                owners.append((key, anchor))
-        if len(owners) == 1:
-            key, anchor = owners[0]
-            candidates.setdefault(key, []).append((line.GetElementId(), anchor))
-    return {key: matches[0] for key, matches in candidates.items() if len(matches) == 1}
+        paths[line.GetElementId()] = tuple((v.x, v.y, v.z) for v in vertices)
+    return match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance)
 
 
 def set_by_level_symbology(properties):
@@ -269,7 +341,7 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
         raise RuntimeError(f"Callout {element_id} moved, but its old leader could not be deleted.")
 
 
-def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None, value_tolerance=0):
+def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None, value_tolerance=0, old_leader_level=""):
     model_ref = ISessionMgr.GetActiveDgnModelRef()
     if model_ref is None or model_ref.Is3d():
         raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
@@ -282,6 +354,13 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     leader = cache.GetLevelByName(leader_level or annotation_level)
     if not annotation.IsValid() or not leader.IsValid():
         raise RuntimeError("The annotation and leader levels must exist in the active DGN.")
+
+    leader_levels = {annotation.GetLevelId(), leader.GetLevelId()}
+    if old_leader_level:
+        source_level = cache.GetLevelByName(old_leader_level)
+        if not source_level.IsValid():
+            raise RuntimeError("The old leader level must exist in the active DGN.")
+        leader_levels.add(source_level.GetLevelId())
 
     info = model.GetModelInfo()
     _, uor_per_master = info.StorageUnit.ConvertDistanceFrom(info.UorPerStorage, info.MasterUnit)
@@ -322,16 +401,16 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             continue
         key = element.GetElementId()
         labels[key] = (box, ElementPropertiesGetter.GetLocked(element))
+        anchor = callout_origin(element)
+        if anchor is not None and isfinite(anchor.x) and isfinite(anchor.y):
+            anchors[key] = (anchor.x, anchor.y)
         if read_signature:
             try:
                 signature = tuple(read_signature(part) for part in text_parts(element))
             except ValueError:
                 continue
-            if signature and all(signature):
-                anchor = callout_origin(element)
-                if anchor is not None and isfinite(anchor.x) and isfinite(anchor.y):
-                    signatures[key] = signature
-                    anchors[key] = (anchor.x, anchor.y)
+            if signature and all(signature) and key in anchors:
+                signatures[key] = signature
 
     duplicates = []
     if duplicate_distance is not None:
@@ -341,16 +420,19 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     removed_ids = set(duplicates)
     remaining = {key: entry for key, entry in labels.items() if key not in removed_ids}
     gap = CALLOUT_GAP_METERS * info.GetUorPerMeter()
-    moves, unresolved = plan_moves(remaining, gap)
-    old_leaders = find_old_leaders(model_ref, model, labels,
-                                  {annotation.GetLevelId(), leader.GetLevelId()}, gap) if moves or duplicates else {}
-    planned_leaders = sum(key in old_leaders for key in duplicates)
-    planned_leaders += sum(key in old_leaders for key, _, _ in moves)
+    moves, unresolved = plan_moves(remaining, gap, anchors)
+    editable = removed_ids | {key for key, _, _ in moves}
+    old_leaders, cleanup = find_old_leaders(
+        model_ref, model, labels, anchors, editable, leader_levels,
+        LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
+        LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
+    ) if labels else ({}, [])
+    planned_leaders = sum(key in old_leaders for key in editable) + len(cleanup)
     summary = (f"Callouts scanned: {len(labels)}\n"
                f"Duplicates planned for removal: {len(duplicates)}\n"
                f"Moves planned: {len(moves)}\n"
                f"Old leaders matched for removal: {planned_leaders}\n"
-               f"Overlapping labels without a move: {unresolved}\n"
+               f"Unresolved spacing conflicts: {unresolved}\n"
                f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
     if duplicate_distance is not None:
         summary += f"\nCallouts without verifiable duplicate text or origin: {len(labels) - len(signatures)}"
@@ -380,7 +462,13 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             old_id, _ = old_leaders[element_id]
             if EditElementHandle(old_id, model_ref).DeleteFromModel() != 0:
                 raise RuntimeError(f"Completed {completed} moves and deleted {deleted} duplicates. Old leader for {element_id} could not be removed.")
-    return summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
+    cleaned = 0
+    for line_id in cleanup:
+        if EditElementHandle(line_id, model_ref).DeleteFromModel() != 0:
+            raise RuntimeError(f"Cleaned up {cleaned} leftover leaders before line {line_id} could not be removed.")
+        cleaned += 1
+    return (summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
+            + f"\nLeftover vertical leaders deleted: {cleaned}")
 
 
 def show_dialog():
@@ -407,6 +495,7 @@ def show_dialog():
 
     annotation = tk.StringVar(dialog, DEFAULT_ANNOTATION_LEVEL)
     leader = tk.StringVar(dialog, "")
+    old_leader = tk.StringVar(dialog, "")
     rise = tk.StringVar(dialog, str(DEFAULT_VERTICAL_RISE))
     remove_duplicates = tk.BooleanVar(dialog, False)
     tolerance = tk.StringVar(dialog, str(DEFAULT_DUPLICATE_DISTANCE))
@@ -419,32 +508,35 @@ def show_dialog():
     ttk.Label(content, text="Leader level").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
     ttk.Combobox(content, values=[""] + levels, textvariable=leader).grid(row=1, column=1, sticky="ew", pady=4)
     ttk.Label(content, text="Leave blank to use the annotation level.").grid(row=2, column=1, sticky="w")
-    ttk.Label(content, text="Vertical rise").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=8)
+    ttk.Label(content, text="Old leader level").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Combobox(content, values=[""] + levels, textvariable=old_leader).grid(row=3, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Optional, if old leaders use a different level.").grid(row=4, column=1, sticky="w")
+    ttk.Label(content, text="Vertical rise").grid(row=5, column=0, sticky="w", padx=(0, 12), pady=8)
     distance = ttk.Frame(content)
-    distance.grid(row=3, column=1, sticky="w", pady=8)
+    distance.grid(row=5, column=1, sticky="w", pady=8)
     ttk.Entry(distance, textvariable=rise, width=10).pack(side="left")
     ttk.Label(distance, text="drawing master units").pack(side="left", padx=(8, 0))
 
     ttk.Checkbutton(content, text="Remove overlapping duplicate callouts",
-                    variable=remove_duplicates).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 2))
-    ttk.Label(content, text="Duplicate distance").grid(row=5, column=0, sticky="w", padx=(0, 12))
+                    variable=remove_duplicates).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 2))
+    ttk.Label(content, text="Duplicate distance").grid(row=7, column=0, sticky="w", padx=(0, 12))
     duplicate_options = ttk.Frame(content)
-    duplicate_options.grid(row=5, column=1, sticky="w")
+    duplicate_options.grid(row=7, column=1, sticky="w")
     ttk.Entry(duplicate_options, textvariable=tolerance, width=10).pack(side="left")
     ttk.Label(duplicate_options, text="drawing master units").pack(side="left", padx=(8, 0))
 
-    ttk.Label(content, text="Numeric value tolerance").grid(row=6, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Label(content, text="Numeric value tolerance").grid(row=8, column=0, sticky="w", padx=(0, 12), pady=4)
     numeric_options = ttk.Frame(content)
-    numeric_options.grid(row=6, column=1, sticky="w", pady=4)
+    numeric_options.grid(row=8, column=1, sticky="w", pady=4)
     ttk.Entry(numeric_options, textvariable=value_difference, width=10).pack(side="left")
     ttk.Label(numeric_options, text="0 requires exact displayed values").pack(side="left", padx=(8, 0))
 
-    ttk.Separator(content).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 12))
+    ttk.Separator(content).grid(row=9, column=0, columnspan=2, sticky="ew", pady=(8, 12))
     ttk.Label(content, textvariable=report, justify="left", wraplength=480).grid(
-        row=8, column=0, columnspan=2, sticky="w", pady=(0, 12)
+        row=10, column=0, columnspan=2, sticky="w", pady=(0, 12)
     )
     actions = ttk.Frame(content)
-    actions.grid(row=9, column=0, columnspan=2, sticky="e")
+    actions.grid(row=11, column=0, columnspan=2, sticky="e")
 
     def execute(preview):
         annotation_name, leader_name = annotation.get().strip(), leader.get().strip()
@@ -486,7 +578,8 @@ def show_dialog():
         dialog.update_idletasks()
         try:
             report.set(run(annotation_name, leader_name, height, preview=preview,
-                           duplicate_distance=duplicate_distance, value_tolerance=value_tolerance))
+                           duplicate_distance=duplicate_distance, value_tolerance=value_tolerance,
+                           old_leader_level=old_leader.get().strip()))
         except Exception as error:
             report.set(str(error))
 
