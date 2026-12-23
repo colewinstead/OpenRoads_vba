@@ -15,13 +15,13 @@ from MSPyDgnPlatform import (
     LineStringHandler, MSElementTypes, TransformInfo,
     eMISSING_HANDLER_PERMISSION_Transform,
 )
-from MSPyMstnPlatform import ISessionMgr, MessageCenter
+from MSPyMstnPlatform import ISessionMgr, MessageCenter, PyCadInputQueue
 
 DEFAULT_ANNOTATION_LEVEL = "XS_P_FINISHED_GRADE_ELEV_TX"
 DEFAULT_VERTICAL_RISE = 2.0
-DEFAULT_DUPLICATE_DISTANCE = 0.25
-DEFAULT_VALUE_TOLERANCE = 0.05
-CALLOUT_GAP_METERS = 0.10668  # 0.35 ft nominal text clearance.
+DEFAULT_DUPLICATE_DISTANCE = 0.01
+DEFAULT_VALUE_TOLERANCE = 0.01
+CALLOUT_GAP_METERS = 0.06096  # 0.2 ft nominal text clearance.
 LEADER_TIP_TOLERANCE_METERS = 0.3048
 LEADER_ROOT_TOLERANCE_METERS = 0.003048
 NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))")
@@ -228,40 +228,68 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
         owners = [(key, start) for key, (box, _) in labels.items()
                   if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
         if len(points) == 2:
-            if element_id in components and components[element_id][0] in labels:
-                owners = [owner for owner in owners if owner[0] == components[element_id][0]]
             start, tip = sorted(points, key=lambda point: point[1])
             if abs(start[0] - tip[0]) > root_tolerance or tip[1] <= start[1]:
                 continue
-            by_root = [owner for owner in owners if owner[0] in origins
-                       and same_leader_root(start, origins[owner[0]], root_tolerance)]
-            if len(by_root) == 1:
-                owners = by_root
-            straight[element_id] = (start, {key for key, _ in owners})
-        if len(owners) != 1:
-            continue
-        key, start = owners[0]
-        candidates.setdefault(key, []).append((element_id, start))
-        if len(points) == 3:
-            tip = points[-1] if points[0] == start else points[0]
-            box = labels[key][0]
-            if hypot(tip[0] - (box[0] + box[2]) / 2, tip[1] - box[1]) <= root_tolerance:
-                bent[element_id] = (key, start)
+            parent = components[element_id][0] if element_id in components else None
+            if parent in labels:
+                box = labels[parent][0]
+                # A line inside the callout has stronger ownership evidence
+                # than overlapping text ranges in a tightly packed row.
+                near_foot = (start[1] < box[1] - root_tolerance
+                             and tip[1] <= box[1] + tip_tolerance
+                             and abs(tip[1] - box[1]) <= tip_tolerance
+                             and box[0] - tip_tolerance <= tip[0] <= box[2] + tip_tolerance)
+                owners = [(parent, start)] if near_foot else []
+            else:
+                by_root = [owner for owner in owners if owner[0] in origins
+                           and same_leader_root(start, origins[owner[0]], root_tolerance)]
+                if len(by_root) == 1:
+                    owners = by_root
+            straight[element_id] = (start, tip, {key for key, _ in owners})
+        elif len(points) == 3:
+            centered = []
+            for key, start in owners:
+                tip = points[-1] if points[0] == start else points[0]
+                box = labels[key][0]
+                if hypot(tip[0] - (box[0] + box[2]) / 2, tip[1] - box[1]) <= root_tolerance:
+                    centered.append((key, start))
+            if centered:
+                owners = centered
+            if len(centered) == 1:
+                bent[element_id] = centered[0]
+        if len(owners) == 1:
+            key, start = owners[0]
+            candidates.setdefault(key, []).append((element_id, start))
 
-    # Already moved labels may have a bent replacement and a vertical line
-    # at the same original point. Keep any vertical with another plausible owner.
     cleanup = set()
-    for line_id, (start, owners) in straight.items():
-        replacements = [(key, root) for key, root in bent.values()
-                        if same_leader_root(start, root, root_tolerance)]
+    for line_id, (start, tip, owners) in straight.items():
+        parent = components[line_id][0] if line_id in components else None
+        replacements = []
+        for key, root in bent.values():
+            # A moved cell can retain a vertical component with an endpoint
+            # offset from the new stem. For the same owning cell, an overlapping
+            # vertical span is sufficient; other lines still need the same root.
+            shared_stem = (parent == key and abs(root[0] - start[0]) <= root_tolerance
+                           and start[1] - tip_tolerance <= root[1] < tip[1])
+            if same_leader_root(start, root, root_tolerance) or shared_stem:
+                replacements.append(key)
         if len(replacements) == 1:
-            key, _ = replacements[0]
-            parent = components[line_id][0] if line_id in components else None
-            if (key not in editable and (not owners or owners == {key})
+            key = replacements[0]
+            if (key not in editable and not labels[key][1] and (not owners or owners == {key})
                     and (parent not in labels or parent == key)):
                 cleanup.add(line_id)
-    return ({key: matches[0] for key, matches in candidates.items()
-             if len(matches) == 1 and matches[0][0] not in cleanup}, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)))
+
+    matched = {}
+    for key, matches in candidates.items():
+        options = [match for match in matches if match[0] not in cleanup]
+        owned = [match for match in options
+                 if match[0] in components and components[match[0]][0] == key]
+        if len(owned) == 1:
+            matched[key] = owned[0]
+        elif not owned and len(options) == 1:
+            matched[key] = options[0]
+    return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key))
 
 
 def leader_path(line, kind):
@@ -570,7 +598,6 @@ def show_dialog():
 
     dialog = tk.Tk()
     dialog.title("Resolve Annotation Overlaps")
-    dialog.attributes("-topmost", True)
     dialog.minsize(540, 0)
     dialog.columnconfigure(0, weight=1)
 
@@ -582,7 +609,7 @@ def show_dialog():
     leader = tk.StringVar(dialog, "")
     old_leader = tk.StringVar(dialog, "")
     rise = tk.StringVar(dialog, str(DEFAULT_VERTICAL_RISE))
-    remove_duplicates = tk.BooleanVar(dialog, False)
+    remove_duplicates = tk.BooleanVar(dialog, True)
     tolerance = tk.StringVar(dialog, str(DEFAULT_DUPLICATE_DISTANCE))
     value_difference = tk.StringVar(dialog, str(DEFAULT_VALUE_TOLERANCE))
     report = tk.StringVar(dialog, "Preview counts the changes without editing the DGN.")
@@ -668,15 +695,40 @@ def show_dialog():
         except Exception as error:
             report.set(str(error))
 
+    closed = False
+
+    def close():
+        nonlocal closed
+        closed = True
+        dialog.destroy()
+
     ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
-    ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="left")
-    dialog.bind("<Escape>", lambda event: dialog.destroy())
+    ttk.Button(actions, text="Close", command=close).pack(side="left")
+    dialog.protocol("WM_DELETE_WINDOW", close)
+    dialog.bind("<Escape>", lambda event: close())
     annotation_box.focus_set()
-    dialog.mainloop()
+    # Bentley's TkClock sample alternates Tk events with the host input
+    # loop so normal ORD navigation can continue while the dialog is open.
+    while not closed:
+        dialog.update()
+        if not closed:
+            PyCadInputQueue.PythonMainLoop()
 
 
-try:
-    show_dialog()
-except Exception as error:
-    MessageCenter.ShowErrorMessage("Resolve Annotation Overlaps", str(error), True)
+def open_dialog():
+    import sys
+
+    flag = "_openroads_vba_annotation_dialog_open"
+    if getattr(sys, flag, False):
+        return
+    setattr(sys, flag, True)
+    try:
+        show_dialog()
+    except Exception as error:
+        MessageCenter.ShowErrorMessage("Resolve Annotation Overlaps", str(error), True)
+    finally:
+        delattr(sys, flag)
+
+
+open_dialog()
