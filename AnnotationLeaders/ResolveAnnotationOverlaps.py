@@ -21,23 +21,30 @@ TEXT_TYPES = (MSElementTypes.eTEXT_ELM, MSElementTypes.eTEXT_NODE_ELM)
 CELL_TYPES = (MSElementTypes.eCELL_HEADER_ELM, MSElementTypes.eSHARED_CELL_ELM)
 
 
-def text_parts(element):
+def text_parts(element, depth=0):
     if element.GetElementType() in TEXT_TYPES:
         yield element
     elif element.GetElementType() in CELL_TYPES:
+        if depth >= 32:
+            raise ValueError("Cell nesting exceeds the scan limit.")
         child = ChildElemIter(element)
-        while child.IsValid():
-            yield from text_parts(child)
-            child.ToNext()
+        for _ in range(10000):
+            if not child.IsValid():
+                return
+            yield from text_parts(child, depth + 1)
+            # ToNext returns a new iterator. The current iterator is unchanged.
+            child = child.ToNext()
+        raise ValueError("Cell child scan exceeds the scan limit.")
 
 
-def callout_bounds(element, level_id):
+def callout_bounds(element, level_id, identity):
     boxes = []
     matches_level = False
     for part in text_parts(element):
         matches_level |= ElementPropertiesGetter(part).GetLevel() == level_id
         rect = DRange3d()
-        if part.GetHandler().CalcElementRange(part, rect, None) == 0:
+        display = part.DisplayHandler
+        if display is not None and display.CalcElementRange(part, rect, identity) == 0:
             boxes.append((rect.low.x, rect.low.y, rect.high.x, rect.high.y))
     if not matches_level:
         return False, None
@@ -158,13 +165,19 @@ def run():
     if rise <= 0:
         raise RuntimeError("The vertical leader length must be positive.")
 
+    identity = Transform()
+    identity.InitIdentity()
     labels = {}
     skipped = 0
     for ref in model.GetGraphicElements() or ():
         if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES:
             continue
         element = EditElementHandle(ref, model_ref)
-        matches_level, box = callout_bounds(element, annotation.GetLevelId())
+        try:
+            matches_level, box = callout_bounds(element, annotation.GetLevelId(), identity)
+        except ValueError:
+            skipped += 1
+            continue
         if not matches_level:
             continue
         if box is None or box[2] <= box[0] or box[3] <= box[1]:
@@ -176,7 +189,7 @@ def run():
     summary = (f"Callouts scanned: {len(labels)}\n"
                f"Moves planned: {len(moves)}\n"
                f"Overlapping labels without a move: {unresolved}\n"
-               f"Callouts with unusable bounds: {skipped}")
+               f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
     if PREVIEW_ONLY:
         sample = ", ".join(str(move[0]) for move in moves[:10])
         if sample:
