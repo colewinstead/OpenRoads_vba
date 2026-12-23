@@ -12,7 +12,7 @@ from MSPyBentleyGeom import DPoint3d, DPoint3dArray, DRange3d, DVec3d, Transform
 from MSPyDgnPlatform import (
     ChildElemIter, DgnModel, DgnModelType, EditElementHandle, ElementPropertiesGetter, ElementPropertiesSetter,
     COLOR_BYLEVEL, STYLE_BYLEVEL, WEIGHT_BYLEVEL, ICurvePathQuery,
-    LineStringHandler, MSElementTypes, TransformInfo,
+    LineStringHandler, MSElementTypes, TransformInfo, XAttributeHandle, XAttributeHandlerId,
     eMISSING_HANDLER_PERMISSION_Transform,
 )
 from MSPyMstnPlatform import ISessionMgr, MessageCenter, PyCadInputQueue
@@ -24,6 +24,9 @@ DEFAULT_VALUE_TOLERANCE = 0.01
 CALLOUT_GAP_METERS = 0.06096  # 0.2 ft nominal text clearance.
 LEADER_TIP_TOLERANCE_METERS = 0.3048
 LEADER_ROOT_TOLERANCE_METERS = 0.003048
+GENERATED_LEADER_HANDLER = (0x6CA5, 0x73E1)
+GENERATED_LEADER_ATTRIBUTE = 0x5B67D211
+GENERATED_LEADER_MARKER = b"colewinstead/OpenRoads_vba/AnnotationLeaders/generated/v1"
 NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))")
 
 TEXT_TYPES = (MSElementTypes.eTEXT_ELM, MSElementTypes.eTEXT_NODE_ELM)
@@ -518,6 +521,14 @@ def set_by_level_symbology(properties):
         properties.SetLinestyle(unsigned_style, None)
 
 
+def is_generated_leader(ref):
+    if ref is None or ref.GetElementType() != MSElementTypes.eLINE_STRING_ELM:
+        return False
+    handler = XAttributeHandlerId(*GENERATED_LEADER_HANDLER)
+    attribute = XAttributeHandle(ref, handler, GENERATED_LEADER_ATTRIBUTE)
+    return attribute.IsValid() and attribute.GetData() == GENERATED_LEADER_MARKER
+
+
 def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old_leader=None):
     element = EditElementHandle(element_id, model_ref)
     old_ref = element.GetElementRef()
@@ -550,10 +561,15 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
     properties.Apply(leader)
     if ElementPropertiesGetter(leader).GetLevel() != leader_level:
         raise RuntimeError(f"Could not set the leader level for element {element_id}.")
+    handler_id = XAttributeHandlerId(*GENERATED_LEADER_HANDLER)
+    if leader.ScheduleWriteXAttribute(handler_id, GENERATED_LEADER_ATTRIBUTE, GENERATED_LEADER_MARKER) != 0:
+        raise RuntimeError(f"Could not mark the generated leader for element {element_id}.")
     if leader.AddToModel() != 0:
         raise RuntimeError(f"Could not add leader for element {element_id}.")
     try:
         stored_leader = EditElementHandle(leader.GetElementId(), model_ref)
+        if not is_generated_leader(stored_leader.GetElementRef()):
+            raise RuntimeError(f"ORD did not save the generated-leader marker for element {element_id}.")
         if ElementPropertiesGetter(stored_leader).GetLevel() != leader_level:
             raise RuntimeError(f"ORD saved the new leader for {element_id} on the wrong level.")
         if element.ReplaceInModel(old_ref) != 0:
@@ -793,6 +809,50 @@ def run_scope(active, annotation_level, leader_level, rise, *, batch, preview, p
     return summarize_counts(totals, preview)
 
 
+def find_generated_leaders(active, batch, progress):
+    model = active.GetDgnModel()
+    dgn = model.GetDgnFile()
+    if dgn.IsReadOnly():
+        raise RuntimeError("The active DGN is read-only.")
+    if batch:
+        targets = cross_section_models(dgn)
+    else:
+        targets = [(str(model.GetModelName()), model.GetModelId())]
+
+    plan = []
+    locked = 0
+    for i, (name, model_id) in enumerate(targets, 1):
+        progress(f"Checking {i} of {len(targets)}: {name}")
+        drawing = load_model(dgn, model_id) if batch else model
+        model_ref = drawing if batch else active
+        ids = []
+        for ref in drawing.GetGraphicElements() or ():
+            if not is_generated_leader(ref):
+                continue
+            leader = EditElementHandle(ref, model_ref)
+            if ElementPropertiesGetter.GetLocked(leader):
+                locked += 1
+            else:
+                ids.append(leader.GetElementId())
+        if ids:
+            plan.append((model_ref, name, ids))
+    return plan, locked
+
+
+def remove_generated_leaders(plan):
+    removed = 0
+    for model_ref, name, ids in plan:
+        for element_id in ids:
+            leader = EditElementHandle(element_id, model_ref)
+            if (not leader.IsValid() or not is_generated_leader(leader.GetElementRef())
+                    or ElementPropertiesGetter.GetLocked(leader)):
+                raise RuntimeError(f"Removed {removed} leaders. A planned leader changed in {name}.")
+            if leader.DeleteFromModel() != 0:
+                raise RuntimeError(f"Removed {removed} leaders. ORD could not remove a leader in {name}.")
+            removed += 1
+    return removed
+
+
 def show_dialog():
     import tkinter as tk
     from tkinter import messagebox, ttk
@@ -867,6 +927,41 @@ def show_dialog():
     actions = ttk.Frame(content)
     actions.grid(row=12, column=0, columnspan=2, sticky="e")
 
+    def progress(message):
+        report.set(message)
+        dialog.update_idletasks()
+
+    def active_target():
+        current = ISessionMgr.GetActiveDgnModelRef()
+        if current is None:
+            raise RuntimeError("No active model. Open the target DGN first.")
+        if str(current.GetDgnModel().GetDgnFile().GetFileName()) != filename:
+            raise RuntimeError("The active DGN changed. Reopen this dialog in the target DGN.")
+        return current
+
+    def remove_leaders():
+        try:
+            current = active_target()
+            plan, locked = find_generated_leaders(current, batch.get(), progress)
+            count = sum(len(ids) for _, _, ids in plan)
+            locked_note = f" {locked} locked leaders left in place." if locked else ""
+            if not count:
+                report.set("No marked leaders are available to remove." + locked_note
+                           + " Leaders from earlier versions may still be present.")
+                return
+            scope = "all cross-section drawings in this DGN" if batch.get() else "the active model"
+            if not messagebox.askokcancel(
+                "Remove generated leaders",
+                f"Remove {count} generated leaders in {scope}? Callout text will stay in place.",
+                parent=dialog,
+            ):
+                return
+            active_target()
+            removed = remove_generated_leaders(plan)
+            report.set(f"Removed {removed} generated leaders." + locked_note)
+        except Exception as error:
+            report.set(str(error))
+
     def execute(preview):
         annotation_name, leader_name = annotation.get().strip(), leader.get().strip()
         try:
@@ -887,13 +982,10 @@ def show_dialog():
             if not all(isfinite(value) and value >= 0 for value in (duplicate_distance, value_tolerance)):
                 report.set("Enter nonnegative duplicate distance and numeric tolerances.")
                 return
-        current = ISessionMgr.GetActiveDgnModelRef()
-        if current is None:
-            report.set("No active model. Open the target DGN first.")
-            return
-        current_model = current.GetDgnModel()
-        if str(current_model.GetDgnFile().GetFileName()) != filename:
-            report.set("The active DGN changed. Reopen this dialog in the target DGN.")
+        try:
+            current = active_target()
+        except RuntimeError as error:
+            report.set(str(error))
             return
         use_batch = batch.get()
         target = "all cross-section drawings in this DGN" if use_batch else "the active model"
@@ -905,10 +997,6 @@ def show_dialog():
             parent=dialog,
         ):
             return
-        def progress(message):
-            report.set(message)
-            dialog.update_idletasks()
-
         progress("Scanning callouts…")
         try:
             report.set(run_scope(
@@ -928,6 +1016,7 @@ def show_dialog():
 
     ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
+    ttk.Button(actions, text="Remove generated leaders", command=remove_leaders).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Close", command=close).pack(side="left")
     dialog.protocol("WM_DELETE_WINDOW", close)
     dialog.bind("<Escape>", lambda event: close())
