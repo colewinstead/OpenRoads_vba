@@ -853,7 +853,37 @@ def remove_generated_leaders(plan):
     return removed
 
 
-def annotation_removal_status(element, level_id):
+def line_removal_status(element, level_id):
+    line_types = (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM)
+    kind = element.GetElementType()
+    if kind in line_types:
+        if ElementPropertiesGetter(element).GetLevel() != level_id:
+            return None
+        return "locked" if ElementPropertiesGetter.GetLocked(element) else "line"
+    if kind != MSElementTypes.eCELL_HEADER_ELM:
+        return None
+
+    # Any text, other geometry, or off-level component disqualifies the cell.
+    child = ChildElemIter(element)
+    if not child.IsValid():
+        return None
+    locked = ElementPropertiesGetter.GetLocked(element)
+    for _ in range(10000):
+        if (child.GetElementType() not in line_types
+                or ElementPropertiesGetter(child).GetLevel() != level_id):
+            return None
+        locked = locked or ElementPropertiesGetter.GetLocked(child)
+        child = child.ToNext()
+        if not child.IsValid():
+            return "locked" if locked else "line"
+    return None
+
+
+def annotation_removal_status(element, level_id, *, include_lines=False):
+    if include_lines:
+        line_status = line_removal_status(element, level_id)
+        if line_status:
+            return line_status
     if element.GetElementType() not in TEXT_TYPES + CELL_TYPES:
         return None
     try:
@@ -871,7 +901,7 @@ def annotation_removal_status(element, level_id):
     return "locked" if locked else "remove"
 
 
-def find_annotations_to_remove(active, batch, level_name, progress):
+def find_annotations_to_remove(active, batch, level_name, progress, *, include_lines=False):
     model = active.GetDgnModel()
     dgn = model.GetDgnFile()
     if dgn.IsReadOnly():
@@ -882,42 +912,43 @@ def find_annotations_to_remove(active, batch, level_name, progress):
     level_id = level.GetLevelId()
     targets = cross_section_models(dgn) if batch else [(str(model.GetModelName()), model.GetModelId())]
     plan = []
-    counts = Counter()
+    counts = Counter(models=len(targets))
     for i, (name, model_id) in enumerate(targets, 1):
         progress(f"Checking {i} of {len(targets)}: {name}")
         drawing = load_model(dgn, model_id) if batch else model
         model_ref = drawing if batch else active
         ids = []
         for ref in drawing.GetGraphicElements() or ():
-            if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES:
+            if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES + (
+                    (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM) if include_lines else ()):
                 continue
             element = EditElementHandle(ref, model_ref)
-            status = annotation_removal_status(element, level_id)
+            status = annotation_removal_status(element, level_id, include_lines=include_lines)
             if status is not None:
                 counts[status] += 1
-                if status == "remove":
-                    ids.append(element.GetElementId())
+                if status in ("remove", "line"):
+                    ids.append((element.GetElementId(), status))
         if ids:
             plan.append((model_ref, name, ids))
     return plan, level_id, counts
 
 
-def remove_level_annotations(plan, level_id):
+def remove_level_annotations(plan, level_id, *, include_lines=False):
     # Recheck eligibility after confirmation, before deleting any elements.
     for model_ref, name, ids in plan:
-        for element_id in ids:
+        for element_id, expected in ids:
             element = EditElementHandle(element_id, model_ref)
-            if not element.IsValid() or annotation_removal_status(element, level_id) != "remove":
-                raise RuntimeError(f"An annotation changed in {name}. Run the removal again to refresh the list.")
+            if not element.IsValid() or annotation_removal_status(element, level_id, include_lines=include_lines) != expected:
+                raise RuntimeError(f"An element changed in {name}. Run the removal again to refresh the list.")
 
     removed = 0
     for model_ref, name, ids in plan:
-        for element_id in ids:
+        for element_id, expected in ids:
             element = EditElementHandle(element_id, model_ref)
-            if not element.IsValid() or annotation_removal_status(element, level_id) != "remove":
-                raise RuntimeError(f"Removed {removed} annotations. An annotation changed in {name}.")
+            if not element.IsValid() or annotation_removal_status(element, level_id, include_lines=include_lines) != expected:
+                raise RuntimeError(f"Removed {removed} elements. An element changed in {name}.")
             if element.DeleteFromModel() != 0:
-                raise RuntimeError(f"Removed {removed} annotations. ORD could not remove an annotation in {name}.")
+                raise RuntimeError(f"Removed {removed} elements. ORD could not remove an element in {name}.")
             removed += 1
     return removed
 
@@ -951,6 +982,7 @@ def show_dialog():
     remove_duplicates = tk.BooleanVar(dialog, True)
     tolerance = tk.StringVar(dialog, str(DEFAULT_DUPLICATE_DISTANCE))
     value_difference = tk.StringVar(dialog, str(DEFAULT_VALUE_TOLERANCE))
+    include_level_lines = tk.BooleanVar(dialog, False)
     report = tk.StringVar(dialog, "Preview counts the changes without editing the DGN.")
 
     ttk.Label(content, text="Scope").grid(row=0, column=0, sticky="nw", padx=(0, 12), pady=4)
@@ -997,6 +1029,8 @@ def show_dialog():
     actions.grid(row=12, column=0, columnspan=2, sticky="e")
     cleanup_actions = ttk.Frame(content)
     cleanup_actions.grid(row=13, column=0, columnspan=2, sticky="e", pady=(8, 0))
+    ttk.Checkbutton(content, text="Include lines on the annotation level",
+                    variable=include_level_lines).grid(row=14, column=0, columnspan=2, sticky="e")
 
     def progress(message):
         report.set(message)
@@ -1038,29 +1072,36 @@ def show_dialog():
             current = active_target()
             use_batch = batch.get()
             level_name = annotation.get().strip()
-            plan, level_id, counts = find_annotations_to_remove(current, use_batch, level_name, progress)
+            include_lines = include_level_lines.get()
+            plan, level_id, counts = find_annotations_to_remove(
+                current, use_batch, level_name, progress, include_lines=include_lines,
+            )
             notes = []
             if counts["locked"]:
-                notes.append(f'{counts["locked"]} locked annotations left in place.')
+                notes.append(f'{counts["locked"]} locked elements left in place.')
             if counts["mixed"]:
                 notes.append(f'{counts["mixed"]} cells with text on other levels left in place.')
             suffix = " " + " ".join(notes) if notes else ""
-            if not counts["remove"]:
-                report.set(f"No removable annotations found on {level_name}." + suffix)
+            scanned = f'Models scanned: {counts["models"]}.'
+            if not counts["remove"] and not counts["line"]:
+                report.set(f"No removable elements found on {level_name}. " + scanned + suffix)
                 return
             scope = "across the cross-section drawings in this DGN" if use_batch else "in the active model"
-            if not messagebox.askokcancel(
-                "Remove annotations on level",
-                f'Remove {counts["remove"]} annotations on {level_name} {scope}?'
-                "\n\nGenerated leaders are managed by the separate removal button.",
-                parent=dialog,
-            ):
+            items = f'{counts["remove"]} annotations'
+            if include_lines:
+                items += f' and {counts["line"]} lines or line-only cells'
+            confirmation = f"Remove {items} on {level_name} {scope}?"
+            if include_lines:
+                confirmation += "\n\nThis includes unmarked lines on that level."
+            else:
+                confirmation += "\n\nStandalone leaders will stay in place."
+            if not messagebox.askokcancel("Remove annotations on level", confirmation, parent=dialog):
                 return
             checked = active_target()
             if not use_batch and checked.GetDgnModel().GetModelId() != current.GetDgnModel().GetModelId():
                 raise RuntimeError("The active model changed. Run the removal again in the target model.")
-            removed = remove_level_annotations(plan, level_id)
-            report.set(f"Removed {removed} annotations on {level_name}." + suffix)
+            removed = remove_level_annotations(plan, level_id, include_lines=include_lines)
+            report.set(f"Removed {removed} elements on {level_name}. " + scanned + suffix)
         except Exception as error:
             report.set(str(error))
 
