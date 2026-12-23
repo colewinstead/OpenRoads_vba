@@ -238,11 +238,28 @@ def plotted_point_matches(signature, x, y, units_per_master):
                for indices in ((1, 0), (0, 1)))
 
 
+def overdrawn_stem(old_start, old_tip, new_start, elbow, tolerance):
+    # The old leader continues vertically through the elbow where its
+    # replacement turns. Verify the shared stem, not just an intersection.
+    rise = elbow[1] - new_start[1]
+    if rise <= 4 * tolerance:
+        return False
+    if abs(new_start[0] - elbow[0]) > tolerance or abs(new_start[2] - old_start[2]) > tolerance:
+        return False
+    if max(abs(old_start[0] - new_start[0]), abs(old_tip[0] - new_start[0])) > tolerance:
+        return False
+    if abs(old_start[1] - new_start[1]) > max(2 * tolerance, 0.1 * rise):
+        return False
+    shared = min(old_tip[1], elbow[1]) - max(old_start[1], new_start[1])
+    return shared >= 0.85 * rise and old_tip[1] > elbow[1] + tolerance
+
+
 def match_leaders(paths, labels, origins, editable, tip_tolerance, root_tolerance, components,
                   leader_only, signatures, units_per_master):
     candidates = {}
     straight = {}
     bent = {}
+    bends_by_geometry = {}
     for element_id, points in paths.items():
         owners = [(key, start) for key, (box, _) in labels.items()
                   if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
@@ -281,6 +298,25 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
                 owners = centered
             if len(centered) == 1:
                 bent[element_id] = centered[0]
+            # Previously drawn leaders can end on the corner or have a
+            # slightly different text range. Confirm a unique nearby callout.
+            foot_tolerance = max(root_tolerance, min(tip_tolerance, units_per_master * 0.1))
+            oriented = []
+            for path in (points, points[::-1]):
+                root, elbow, end = path
+                if (elbow[1] <= root[1] or abs(root[0] - elbow[0]) > root_tolerance
+                        or abs(end[0] - elbow[0]) <= root_tolerance):
+                    continue
+                possible = centered or [
+                    (key, root) for key, (box, _) in labels.items()
+                    if box[0] - foot_tolerance <= end[0] <= box[2] + foot_tolerance
+                    and abs(end[1] - box[1]) <= foot_tolerance
+                    and root[1] < box[1] - foot_tolerance
+                ]
+                if len(possible) == 1 and possible[0][1] == root:
+                    oriented.append((possible[0][0], root, elbow))
+            if len(oriented) == 1:
+                bends_by_geometry[element_id] = oriented[0]
         if len(owners) == 1:
             key, start = owners[0]
             candidates.setdefault(key, []).append((element_id, start))
@@ -323,6 +359,17 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
                         replacements = numeric_bends
                     elif len(numeric_bends) > 1:
                         continue
+        overlay_owner = None
+        if line_id in leader_only:
+            overlays = [
+                (bend_id, key, root) for bend_id, (key, root, elbow) in bends_by_geometry.items()
+                if overdrawn_stem(start, tip, root, elbow, 2 * root_tolerance)
+            ]
+            if len(overlays) == 1:
+                replacements = overlays
+                overlay_owner = overlays[0][1]
+            elif len(overlays) > 1:
+                continue
         if len(replacements) != 1:
             continue
         bend_id, key, root = replacements[0]
@@ -333,7 +380,7 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
             # Its embedded predecessor can be removed after moving the cell.
             # Leave separate cells alone in this case to avoid claiming a
             # standalone competitor that's about to be edited.
-            if parent != key and numeric_owner != key:
+            if parent != key and numeric_owner != key and overlay_owner != key:
                 continue
             retained_bends[key] = (bend_id, root)
         cleanup.add(line_id)
@@ -362,18 +409,30 @@ def leader_path(line, kind, *, include_locked=False):
     if not include_locked and ElementPropertiesGetter.GetLocked(line):
         return None
     curve = ICurvePathQuery.ElementToCurveVector(line)
-    if curve is None or len(curve) != 1:
+    if curve is None:
         return None
+
+    def coords(point):
+        return point.x, point.y, point.z
+
     if kind == MSElementTypes.eLINE_STRING_ELM:
-        vertices = curve[0].GetLineString()
-        if vertices is None or len(vertices) != 3:
-            return None
-    else:
-        start, end = DPoint3d(), DPoint3d()
-        if not curve.GetStartEnd(start, end):
-            return None
-        vertices = (start, end)
-    return tuple((v.x, v.y, v.z) for v in vertices)
+        if len(curve) == 1:
+            vertices = curve[0].GetLineString()
+            if vertices is not None and len(vertices) == 3:
+                return tuple(map(coords, vertices))
+        elif len(curve) == 2:
+            # ORD may decompose a two-leg line string into two primitives.
+            a, elbow_in, elbow_out, b = (DPoint3d() for _ in range(4))
+            if (curve[0].GetStartEnd(a, elbow_in) and curve[1].GetStartEnd(elbow_out, b)
+                    and coords(elbow_in) == coords(elbow_out)):
+                return tuple(map(coords, (a, elbow_in, b)))
+        return None
+    if len(curve) != 1:
+        return None
+    start, end = DPoint3d(), DPoint3d()
+    if not curve.GetStartEnd(start, end):
+        return None
+    return coords(start), coords(end)
 
 
 def find_old_leaders(model_ref, model, labels, origins, editable, level_ids,
