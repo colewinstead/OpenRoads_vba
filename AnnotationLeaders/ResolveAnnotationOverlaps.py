@@ -10,7 +10,7 @@ import MSPyBentleyGeom
 import MSPyECObjects
 from MSPyBentleyGeom import DPoint3d, DPoint3dArray, DRange3d, DVec3d, Transform
 from MSPyDgnPlatform import (
-    ChildElemIter, EditElementHandle, ElementPropertiesGetter, ElementPropertiesSetter,
+    ChildElemIter, DgnModel, DgnModelType, EditElementHandle, ElementPropertiesGetter, ElementPropertiesSetter,
     COLOR_BYLEVEL, STYLE_BYLEVEL, WEIGHT_BYLEVEL, ICurvePathQuery,
     LineStringHandler, MSElementTypes, TransformInfo,
     eMISSING_HANDLER_PERMISSION_Transform,
@@ -399,16 +399,11 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
         preferred = owned or printed or options
         if len(preferred) == 1:
             matched[key] = preferred[0]
-    # Diagnostic only. A visible straight segment can still be a legitimate
-    # original leader, so these candidates are not classified as redundant.
-    matched_ids = {match[0] for key, match in matched.items() if key in editable} | cleanup
-    unmatched = sorted({parent for key, (parent, _) in components.items()
-                        if key in straight and key not in matched_ids and (parent in labels or key in leader_only)})
-    return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)), unmatched
+    return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key))
 
 
-def leader_path(line, kind, *, include_locked=False):
-    if not include_locked and ElementPropertiesGetter.GetLocked(line):
+def leader_path(line, kind):
+    if ElementPropertiesGetter.GetLocked(line):
         return None
     curve = ICurvePathQuery.ElementToCurveVector(line)
     if curve is None:
@@ -577,11 +572,10 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
     return leader.GetElementId(), (element_id, root, elbow)
 
 
-def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate_distance=None, value_tolerance=0, old_leader_level=""):
-    model_ref = ISessionMgr.GetActiveDgnModelRef()
-    if model_ref is None or model_ref.Is3d():
-        raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
-    model = model_ref.GetDgnModel()
+def run_model(model_ref, model, annotation_level, leader_level, rise_master_units, *,
+              preview, duplicate_distance=None, value_tolerance=0, old_leader_level=""):
+    if model_ref.Is3d():
+        raise RuntimeError("Annotation cleanup requires a 2D model.")
     dgn_file = model.GetDgnFile()
     if not preview and dgn_file.IsReadOnly():
         raise RuntimeError("The active DGN is read-only.")
@@ -655,50 +649,28 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     gap = CALLOUT_GAP_METERS * info.GetUorPerMeter()
     moves, unresolved = plan_moves(remaining, gap, anchors)
     editable = removed_ids | {key for key, _, _ in moves}
-    old_leaders, cleanup, unmatched_cells = find_old_leaders(
+    old_leaders, cleanup = find_old_leaders(
         model_ref, model, labels, anchors, editable, leader_levels,
         LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
         LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
         signatures, uor_per_master,
-    ) if labels else ({}, [], [])
+    ) if labels else ({}, [])
     # Never use a stale sibling position after removing another child from
     # the same parent. Leave a parent alone if multiple child edits were planned.
     cleanup = [key for key in cleanup if not isinstance(key, tuple) or key[0] not in removed_ids]
     targets = [old_leaders[key][0] for key in editable if key in old_leaders] + cleanup
     component_counts = Counter(target[0] for target in targets if isinstance(target, tuple))
-    unmatched_cells = sorted(set(unmatched_cells) | {
-        parent for parent, count in component_counts.items() if count > 1
-    })
     old_leaders = {key: match for key, match in old_leaders.items()
                    if not isinstance(match[0], tuple) or component_counts[match[0][0]] == 1}
     cleanup = [key for key in cleanup if not isinstance(key, tuple) or component_counts[key[0]] == 1]
-    planned_leaders = sum(key in old_leaders for key in editable) + len(cleanup)
-    embedded_removals = sum(isinstance(old_leaders[key][0], tuple)
-                            for key in editable if key in old_leaders)
-    embedded_removals += sum(isinstance(key, tuple) for key in cleanup)
-    summary = (f"Callouts scanned: {len(labels)}\n"
-               f"Duplicates planned for removal: {len(duplicates)}\n"
-               f"Moves planned: {len(moves)}\n"
-               f"Old leaders matched for removal: {planned_leaders} ({embedded_removals} inside cells)\n"
-               f"Unresolved spacing conflicts: {unresolved}\n"
-               f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
-    if duplicate_distance is not None:
-        summary += f"\nCallouts without verifiable duplicate text or origin: {len(labels) - len(signatures.keys() & anchors.keys())}"
-    if duplicates:
-        summary += "\nFirst duplicate element IDs: " + ", ".join(map(str, duplicates[:10]))
+    counts = Counter(models=1, callouts=len(labels), conflicts=unresolved, skipped=skipped)
     if preview:
-        if cleanup:
-            cleanup_ids = [key[0] if isinstance(key, tuple) else key for key in cleanup[:8]]
-            summary += "\nLeftover leader IDs to remove: " + ", ".join(map(str, cleanup_ids))
-        if unmatched_cells:
-            summary += (f"\nCells with vertical lines left in place: {len(unmatched_cells)}"
-                        + " (first IDs: " + ", ".join(map(str, unmatched_cells[:6])) + ")")
-        sample = ", ".join(str(move[0]) for move in moves[:10])
-        if sample:
-            summary += f"\nFirst planned element IDs: {sample}"
-        return "Preview only. No elements changed.\n" + summary
+        counts.update(moves=len(moves), duplicates=len(duplicates),
+                      leaders=sum(key in old_leaders for key in editable) + len(cleanup))
+        return counts
 
     completed = 0
+    replaced_leaders = 0
     confirmed_bends = {}
     for element_id, dx, box in moves:
         try:
@@ -709,6 +681,7 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
         confirmed_bends[leader_id] = confirmed
         remaining[element_id] = (box, remaining[element_id][1])
         completed += 1
+        replaced_leaders += int(element_id in old_leaders)
 
     deleted = 0
     for element_id in duplicates:
@@ -720,6 +693,7 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             old_id, _ = old_leaders[element_id]
             if not isinstance(old_id, tuple) or old_id[0] != element_id:
                 remove_old_leader(model_ref, old_id)
+            replaced_leaders += 1
     cleaned = 0
     # Deleting a child shifts the positions of its following siblings.
     for line_id in sorted(cleanup, key=lambda key: (isinstance(key, tuple),
@@ -733,7 +707,7 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     if confirmed_bends:
         # Re-scan the model after the new bends exist and earlier deletions
         # have settled. This also refreshes cell child indices before edits.
-        _, newly_matched, _ = find_old_leaders(
+        _, newly_matched = find_old_leaders(
             model_ref, model, remaining, anchors, set(), leader_levels,
             LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
             LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
@@ -748,94 +722,75 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
             except RuntimeError as error:
                 raise RuntimeError(f"Cleaned up {cleaned} leftover leaders. {error}") from error
             cleaned += 1
-    return (summary + f"\nDuplicates deleted: {deleted}\nLabels moved with leaders: {completed}"
-            + f"\nLeftover vertical leaders deleted: {cleaned}")
+    counts.update(moves=completed, duplicates=deleted, leaders=replaced_leaders + cleaned)
+    return counts
 
 
-def inspect_selected_leaders():
-    from ntpath import basename
+def cross_section_models(dgn_file):
+    # Follow the station-name convention used by the grid batch.
+    targets = []
+    for item in dgn_file.GetModelIndex():
+        name = str(item.GetName())
+        if (not item.IsDeleted() and item.GetModelType() == DgnModelType.eDrawing
+                and "+" in name and "[sheet]" not in name.casefold()):
+            targets.append((name, item.GetModelId()))
+    return targets
 
-    from MSPyDgnPlatform import ElementHandle
-    from MSPyDgnView import SelectionSetManager
 
-    selection = SelectionSetManager.GetManager()
-    count = selection.NumSelected()
-    if count == 0:
-        raise RuntimeError("Select a leftover old leader or its cell in ORD first.")
-    if count > 8:
-        raise RuntimeError("Select up to eight elements, including the leftover lines and their bent replacements.")
-    output = ["Resolve Annotation Overlaps — selection inspection (read-only)"]
-    active = ISessionMgr.GetActiveDgnModelRef()
-    active_model = active.GetDgnModel() if active is not None else None
-    line_types = (MSElementTypes.eLINE_ELM, MSElementTypes.eLINE_STRING_ELM)
-    type_names = {line_types[0]: "Line", line_types[1]: "Line string",
-                  TEXT_TYPES[0]: "Text", TEXT_TYPES[1]: "Text node",
-                  CELL_TYPES[0]: "Cell", CELL_TYPES[1]: "Shared cell"}
+def load_model(dgn_file, model_id):
+    first, second = dgn_file.LoadRootModelById(model_id, True)
+    # ORD 2026 and the published binding return the pair in different orders.
+    if isinstance(first, DgnModel) or first is None:
+        model, status = first, second
+    elif isinstance(second, DgnModel) or second is None:
+        model, status = second, first
+    else:
+        raise RuntimeError("ORD returned an unexpected model-load result.")
+    if status != 0 or model is None:
+        raise RuntimeError("ORD could not load the drawing model.")
+    return model
 
-    def point_string(xyz, units_per_master):
-        return "(" + ", ".join(f"{value / units_per_master:.5f}" for value in xyz) + ")"
 
-    def describe(element, cache, units_per_master, prefix, depth, remaining):
-        if remaining[0] == 0:
-            return
-        remaining[0] -= 1
-        kind = element.GetElementType()
-        prop = ElementPropertiesGetter(element)
-        level_id = prop.GetLevel()
-        level = cache.GetLevel(level_id)
-        level_name = str(level.GetName()) if level.IsValid() else f"ID {level_id}"
-        ref = element.GetElementRef()
-        parent = ref.GetParentElementRef() if ref is not None else None
-        fields = f"{type_names.get(kind, str(kind))} ID {element.GetElementId()}, level {level_name}"
-        if parent is not None:
-            fields += f", parent ID {parent.GetElementId()}"
-        if ElementPropertiesGetter.GetLocked(element):
-            fields += ", locked"
-        output.append(prefix + fields)
-        if kind in line_types:
-            path = leader_path(element, kind, include_locked=True)
-            if path:
-                output.append(prefix + "  vertices: " + " -> ".join(
-                    point_string(point, units_per_master) for point in path))
-            else:
-                output.append(prefix + "  not represented as a supported two- or three-point leader")
-        if kind in CELL_TYPES and depth < 4:
-            child = ChildElemIter(element)
-            ordinal = 0
-            while child.IsValid() and remaining[0] > 0:
-                describe(child, cache, units_per_master, prefix + f"  child {ordinal}: ",
-                         depth + 1, remaining)
-                child = child.ToNext()
-                ordinal += 1
+def summarize_counts(counts, preview):
+    heading = "Preview. No elements changed." if preview else "Cleanup results"
+    lines = [heading, f"Models scanned: {counts['models']}", f"Callouts scanned: {counts['callouts']}"]
+    if preview:
+        lines += [f"Callouts to move: {counts['moves']}", f"Duplicates to remove: {counts['duplicates']}",
+                  f"Old leaders matched so far: {counts['leaders']}"]
+    else:
+        lines += [f"Callouts moved: {counts['moves']}", f"Duplicates removed: {counts['duplicates']}",
+                  f"Old leaders removed: {counts['leaders']}"]
+    if counts["conflicts"]:
+        lines.append(f"Spacing conflicts left: {counts['conflicts']}")
+    if counts["skipped"]:
+        lines.append(f"Elements skipped: {counts['skipped']}")
+    return "\n".join(lines)
 
-    for index in range(count):
-        element = ElementHandle()
-        if selection.GetElement(index, element) != 0 or not element.IsValid():
-            output.append(f"Selection {index + 1}: ORD did not return a valid element.")
-            continue
-        model = element.DgnModel
-        if model is None:
-            output.append(f"Selection {index + 1}: no owning model.")
-            continue
-        dgn = model.GetDgnFile()
-        filename = str(dgn.GetFileName())
-        native = active_model is not None and (
-            filename.casefold(), model.GetModelId()
-        ) == (str(active_model.GetDgnFile().GetFileName()).casefold(), active_model.GetModelId())
-        output.append(f"Selection {index + 1}: {basename(filename)} / {model.GetModelName()} "
-                      f"({'active model' if native else 'different model or reference'})")
-        info = model.GetModelInfo()
-        status, units = info.StorageUnit.ConvertDistanceFrom(info.UorPerStorage, info.MasterUnit)
-        if status != 0 or not isfinite(units) or units <= 0:
-            units = 1.0
-            output.append("Coordinates in storage units.")
-        else:
-            output.append("Coordinates in drawing master units.")
-        remaining = [32]
-        describe(element, dgn.GetLevelCache(), units, "  ", 0, remaining)
-        if remaining[0] == 0:
-            output.append("  Further children omitted.")
-    return "\n".join(output)
+
+def run_scope(active, annotation_level, leader_level, rise, *, batch, preview, progress, **options):
+    model = active.GetDgnModel()
+    dgn_file = model.GetDgnFile()
+    if not preview and dgn_file.IsReadOnly():
+        raise RuntimeError("The active DGN is read-only.")
+    if not batch:
+        return summarize_counts(
+            run_model(active, model, annotation_level, leader_level, rise, preview=preview, **options),
+            preview,
+        )
+
+    targets = cross_section_models(dgn_file)
+    if not targets:
+        return "No cross-section drawing models were found in the current DGN."
+    totals = Counter()
+    for index, (name, model_id) in enumerate(targets, 1):
+        progress(f"Scanning {index} of {len(targets)}: {name}")
+        try:
+            drawing = load_model(dgn_file, model_id)
+            totals.update(run_model(drawing, drawing, annotation_level, leader_level, rise,
+                                    preview=preview, **options))
+        except Exception as error:
+            return summarize_counts(totals, preview) + f"\nStopped in {name}: {error}"
+    return summarize_counts(totals, preview)
 
 
 def show_dialog():
@@ -843,11 +798,11 @@ def show_dialog():
     from tkinter import messagebox, ttk
 
     active = ISessionMgr.GetActiveDgnModelRef()
-    if active is None or active.Is3d():
-        raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
+    if active is None:
+        raise RuntimeError("Open a DGN to run annotation cleanup.")
     model = active.GetDgnModel()
     dgn = model.GetDgnFile()
-    context = (str(dgn.GetFileName()), model.GetModelId())
+    filename = str(dgn.GetFileName())
     levels = sorted({str(level.GetName()) for level in dgn.GetLevelCache()}, key=str.casefold)
 
     dialog = tk.Tk()
@@ -859,6 +814,7 @@ def show_dialog():
     content.grid(sticky="nsew")
     content.columnconfigure(1, weight=1)
 
+    batch = tk.BooleanVar(dialog, False)
     annotation = tk.StringVar(dialog, DEFAULT_ANNOTATION_LEVEL)
     leader = tk.StringVar(dialog, "")
     old_leader = tk.StringVar(dialog, "")
@@ -868,41 +824,48 @@ def show_dialog():
     value_difference = tk.StringVar(dialog, str(DEFAULT_VALUE_TOLERANCE))
     report = tk.StringVar(dialog, "Preview counts the changes without editing the DGN.")
 
-    ttk.Label(content, text="Annotation level").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Label(content, text="Scope").grid(row=0, column=0, sticky="nw", padx=(0, 12), pady=4)
+    scope = ttk.Frame(content)
+    scope.grid(row=0, column=1, sticky="w", pady=4)
+    ttk.Radiobutton(scope, text="Active model", variable=batch, value=False).pack(anchor="w")
+    ttk.Radiobutton(scope, text="All cross-section drawings in this DGN",
+                    variable=batch, value=True).pack(anchor="w")
+
+    ttk.Label(content, text="Annotation level").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
     annotation_box = ttk.Combobox(content, values=levels, textvariable=annotation, width=38)
-    annotation_box.grid(row=0, column=1, sticky="ew", pady=4)
-    ttk.Label(content, text="Leader level").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
-    ttk.Combobox(content, values=[""] + levels, textvariable=leader).grid(row=1, column=1, sticky="ew", pady=4)
-    ttk.Label(content, text="Leave blank to use the annotation level.").grid(row=2, column=1, sticky="w")
-    ttk.Label(content, text="Old leader level").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=4)
-    ttk.Combobox(content, values=[""] + levels, textvariable=old_leader).grid(row=3, column=1, sticky="ew", pady=4)
-    ttk.Label(content, text="Optional, if old leaders use a different level.").grid(row=4, column=1, sticky="w")
-    ttk.Label(content, text="Vertical rise").grid(row=5, column=0, sticky="w", padx=(0, 12), pady=8)
+    annotation_box.grid(row=1, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Leader level").grid(row=2, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Combobox(content, values=[""] + levels, textvariable=leader).grid(row=2, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Leave blank to use the annotation level.").grid(row=3, column=1, sticky="w")
+    ttk.Label(content, text="Old leader level").grid(row=4, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Combobox(content, values=[""] + levels, textvariable=old_leader).grid(row=4, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Optional, if old leaders use a different level.").grid(row=5, column=1, sticky="w")
+    ttk.Label(content, text="Vertical rise").grid(row=6, column=0, sticky="w", padx=(0, 12), pady=8)
     distance = ttk.Frame(content)
-    distance.grid(row=5, column=1, sticky="w", pady=8)
+    distance.grid(row=6, column=1, sticky="w", pady=8)
     ttk.Entry(distance, textvariable=rise, width=10).pack(side="left")
     ttk.Label(distance, text="drawing master units").pack(side="left", padx=(8, 0))
 
     ttk.Checkbutton(content, text="Remove overlapping duplicate callouts",
-                    variable=remove_duplicates).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 2))
-    ttk.Label(content, text="Duplicate distance").grid(row=7, column=0, sticky="w", padx=(0, 12))
+                    variable=remove_duplicates).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 2))
+    ttk.Label(content, text="Duplicate distance").grid(row=8, column=0, sticky="w", padx=(0, 12))
     duplicate_options = ttk.Frame(content)
-    duplicate_options.grid(row=7, column=1, sticky="w")
+    duplicate_options.grid(row=8, column=1, sticky="w")
     ttk.Entry(duplicate_options, textvariable=tolerance, width=10).pack(side="left")
     ttk.Label(duplicate_options, text="drawing master units").pack(side="left", padx=(8, 0))
 
-    ttk.Label(content, text="Numeric value tolerance").grid(row=8, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Label(content, text="Numeric value tolerance").grid(row=9, column=0, sticky="w", padx=(0, 12), pady=4)
     numeric_options = ttk.Frame(content)
-    numeric_options.grid(row=8, column=1, sticky="w", pady=4)
+    numeric_options.grid(row=9, column=1, sticky="w", pady=4)
     ttk.Entry(numeric_options, textvariable=value_difference, width=10).pack(side="left")
     ttk.Label(numeric_options, text="0 requires exact displayed values").pack(side="left", padx=(8, 0))
 
-    ttk.Separator(content).grid(row=9, column=0, columnspan=2, sticky="ew", pady=(8, 12))
+    ttk.Separator(content).grid(row=10, column=0, columnspan=2, sticky="ew", pady=(8, 12))
     ttk.Label(content, textvariable=report, justify="left", wraplength=480).grid(
-        row=10, column=0, columnspan=2, sticky="w", pady=(0, 12)
+        row=11, column=0, columnspan=2, sticky="w", pady=(0, 12)
     )
     actions = ttk.Frame(content)
-    actions.grid(row=11, column=0, columnspan=2, sticky="e")
+    actions.grid(row=12, column=0, columnspan=2, sticky="e")
 
     def execute(preview):
         annotation_name, leader_name = annotation.get().strip(), leader.get().strip()
@@ -926,13 +889,15 @@ def show_dialog():
                 return
         current = ISessionMgr.GetActiveDgnModelRef()
         if current is None:
-            report.set("No active model. Close the dialog and reopen it from a 2D model.")
+            report.set("No active model. Open the target DGN first.")
             return
         current_model = current.GetDgnModel()
-        if (str(current_model.GetDgnFile().GetFileName()), current_model.GetModelId()) != context:
-            report.set("The active model changed. Close and reopen this dialog in the target model.")
+        if str(current_model.GetDgnFile().GetFileName()) != filename:
+            report.set("The active DGN changed. Reopen this dialog in the target DGN.")
             return
-        confirmation = "Move overlapping callouts left or right and replace matched old leaders in the active model?"
+        use_batch = batch.get()
+        target = "all cross-section drawings in this DGN" if use_batch else "the active model"
+        confirmation = f"Resolve overlaps and replace matched old leaders in {target}?"
         if duplicate_distance is not None:
             confirmation += "\n\nMatching overlapping duplicates within the set distance will be deleted."
         if not preview and not messagebox.askokcancel(
@@ -940,39 +905,19 @@ def show_dialog():
             parent=dialog,
         ):
             return
-        report.set("Scanning callouts…")
-        dialog.update_idletasks()
+        def progress(message):
+            report.set(message)
+            dialog.update_idletasks()
+
+        progress("Scanning callouts…")
         try:
-            report.set(run(annotation_name, leader_name, height, preview=preview,
-                           duplicate_distance=duplicate_distance, value_tolerance=value_tolerance,
-                           old_leader_level=old_leader.get().strip()))
+            report.set(run_scope(
+                current, annotation_name, leader_name, height, batch=use_batch, preview=preview,
+                progress=progress, duplicate_distance=duplicate_distance,
+                value_tolerance=value_tolerance, old_leader_level=old_leader.get().strip(),
+            ))
         except Exception as error:
             report.set(str(error))
-
-    def inspect_selection():
-        try:
-            details = inspect_selected_leaders()
-        except Exception as error:
-            report.set(f"Inspection unavailable: {error}")
-            return
-        window = tk.Toplevel(dialog)
-        window.title("Leader inspection")
-        window.columnconfigure(0, weight=1)
-        window.rowconfigure(0, weight=1)
-        text = tk.Text(window, width=88, height=20, wrap="word", padx=8, pady=8)
-        text.grid(row=0, column=0, sticky="nsew")
-        text.insert("1.0", details)
-        text.configure(state="disabled")
-        scrollbar = ttk.Scrollbar(window, command=text.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        text.configure(yscrollcommand=scrollbar.set)
-
-        def copy_report():
-            dialog.clipboard_clear()
-            dialog.clipboard_append(details)
-            report.set("Inspection copied. Paste it into the chat.")
-
-        ttk.Button(window, text="Copy report", command=copy_report).grid(row=1, column=0, pady=8)
 
     closed = False
 
@@ -981,7 +926,6 @@ def show_dialog():
         closed = True
         dialog.destroy()
 
-    ttk.Button(actions, text="Inspect selection", command=inspect_selection).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Close", command=close).pack(side="left")
