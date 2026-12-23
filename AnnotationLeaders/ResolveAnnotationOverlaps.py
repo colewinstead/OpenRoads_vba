@@ -229,9 +229,13 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
                   if (start := old_leader_matches(points, box, tip_tolerance)) is not None]
         if len(points) == 2:
             start, tip = sorted(points, key=lambda point: point[1])
-            if abs(start[0] - tip[0]) > root_tolerance or tip[1] <= start[1]:
-                continue
             parent = components[element_id][0] if element_id in components else None
+            rise = tip[1] - start[1]
+            tilt = root_tolerance
+            if parent in labels:
+                tilt = max(tilt, min(5 * root_tolerance, rise * 0.02))
+            if rise <= 0 or abs(start[0] - tip[0]) > tilt:
+                continue
             if parent in labels:
                 box = labels[parent][0]
                 # A line inside the callout has stronger ownership evidence
@@ -263,25 +267,47 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
             candidates.setdefault(key, []).append((element_id, start))
 
     cleanup = set()
+    retained_bends = {}
     for line_id, (start, tip, owners) in straight.items():
         parent = components[line_id][0] if line_id in components else None
-        replacements = []
-        for key, root in bent.values():
-            # A moved cell can retain a vertical component with an endpoint
-            # offset from the new stem. For the same owning cell, an overlapping
-            # vertical span is sufficient; other lines still need the same root.
-            shared_stem = (parent == key and abs(root[0] - start[0]) <= root_tolerance
-                           and start[1] - tip_tolerance <= root[1] < tip[1])
-            if same_leader_root(start, root, root_tolerance) or shared_stem:
-                replacements.append(key)
-        if len(replacements) == 1:
-            key = replacements[0]
-            if (key not in editable and not labels[key][1] and (not owners or owners == {key})
-                    and (parent not in labels or parent == key)):
-                cleanup.add(line_id)
+        # Where the cell itself establishes ownership, its centered bent
+        # replacement can identify the old vertical even if their stems
+        # aren't coincident. Standalone lines still require a shared root.
+        cell_replacements = [
+            (bend_id, key, root) for bend_id, (key, root) in bent.items()
+            if parent == key
+            and start[1] < labels[key][0][1] - root_tolerance
+            and tip[1] <= labels[key][0][1] + tip_tolerance
+            and (abs(root[1] - start[1]) <= tip_tolerance
+                 or (abs(root[0] - start[0]) <= root_tolerance
+                     and start[1] - tip_tolerance <= root[1] < tip[1]))
+        ]
+        replacements = cell_replacements or [
+            (bend_id, key, root) for bend_id, (key, root) in bent.items()
+            if same_leader_root(start, root, root_tolerance)
+            and (not owners or owners == {key})
+            and (parent not in labels or parent == key)
+        ]
+        if len(replacements) != 1:
+            continue
+        bend_id, key, root = replacements[0]
+        if labels[key][1]:
+            continue
+        if key in editable:
+            # The old bend is the best source for the next leader's origin.
+            # Its embedded predecessor can be removed after moving the cell.
+            # Leave separate cells alone in this case to avoid claiming a
+            # standalone competitor that's about to be edited.
+            if parent != key:
+                continue
+            retained_bends[key] = (bend_id, root)
+        cleanup.add(line_id)
 
     matched = {}
     for key, matches in candidates.items():
+        if key in retained_bends:
+            matched[key] = retained_bends[key]
+            continue
         options = [match for match in matches if match[0] not in cleanup]
         owned = [match for match in options
                  if match[0] in components and components[match[0]][0] == key]
@@ -289,7 +315,12 @@ def match_leaders(paths, labels, origins, editable, tip_tolerance, root_toleranc
             matched[key] = owned[0]
         elif not owned and len(options) == 1:
             matched[key] = options[0]
-    return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key))
+    # Diagnostic only. A visible straight segment can still be a legitimate
+    # original leader, so these candidates are not classified as redundant.
+    matched_ids = {match[0] for key, match in matched.items() if key in editable} | cleanup
+    unmatched = sorted({parent for key, (parent, _) in components.items()
+                        if key in straight and key not in matched_ids and parent in labels})
+    return matched, sorted(cleanup, key=lambda key: (isinstance(key, tuple), key)), unmatched
 
 
 def leader_path(line, kind):
@@ -521,15 +552,19 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     gap = CALLOUT_GAP_METERS * info.GetUorPerMeter()
     moves, unresolved = plan_moves(remaining, gap, anchors)
     editable = removed_ids | {key for key, _, _ in moves}
-    old_leaders, cleanup = find_old_leaders(
+    old_leaders, cleanup, unmatched_cells = find_old_leaders(
         model_ref, model, labels, anchors, editable, leader_levels,
         LEADER_TIP_TOLERANCE_METERS * info.GetUorPerMeter(),
         LEADER_ROOT_TOLERANCE_METERS * info.GetUorPerMeter(),
-    ) if labels else ({}, [])
+    ) if labels else ({}, [], [])
     # Never use a stale sibling position after removing another child from
     # the same parent. Leave a parent alone if multiple child edits were planned.
+    cleanup = [key for key in cleanup if not isinstance(key, tuple) or key[0] not in removed_ids]
     targets = [old_leaders[key][0] for key in editable if key in old_leaders] + cleanup
     component_counts = Counter(target[0] for target in targets if isinstance(target, tuple))
+    unmatched_cells = sorted(set(unmatched_cells) | {
+        parent for parent, count in component_counts.items() if count > 1
+    })
     old_leaders = {key: match for key, match in old_leaders.items()
                    if not isinstance(match[0], tuple) or component_counts[match[0][0]] == 1}
     cleanup = [key for key in cleanup if not isinstance(key, tuple) or component_counts[key[0]] == 1]
@@ -548,6 +583,9 @@ def run(annotation_level, leader_level, rise_master_units, *, preview, duplicate
     if duplicates:
         summary += "\nFirst duplicate element IDs: " + ", ".join(map(str, duplicates[:10]))
     if preview:
+        if unmatched_cells:
+            summary += (f"\nCells with vertical lines left in place: {len(unmatched_cells)}"
+                        + " (first IDs: " + ", ".join(map(str, unmatched_cells[:6])) + ")")
         sample = ", ".join(str(move[0]) for move in moves[:10])
         if sample:
             summary += f"\nFirst planned element IDs: {sample}"
