@@ -86,7 +86,7 @@ Private Function Confirm40PercentTransparency(ByVal gridLine As Element) As Bool
     If Right$(displayValue, 1) <> "%" Then Exit Function
 
     If Val(displayValue) <> 40 Then
-        If Not properties.SetValue("40%") Then Exit Function
+        properties.SetValue "40%"
         Set properties = CreatePropertyHandler(gridLine)
         If Not properties.SelectByAccessString("Transparency") Then Exit Function
         displayValue = Replace$(properties.GetDisplayString(), " ", "")
