@@ -1,5 +1,7 @@
 """Move overlapping cross-section callouts and add bent leaders in ORD."""
 
+from math import isfinite
+
 import MSPyBentley
 import MSPyBentleyGeom
 import MSPyECObjects
@@ -11,10 +13,8 @@ from MSPyDgnPlatform import (
 )
 from MSPyMstnPlatform import ISessionMgr, MessageCenter
 
-ANNOTATION_LEVEL = "XS_P_FINISHED_GRADE_ELEV_TX"
-LEADER_LEVEL = ""      # Blank uses the annotation level.
-VERTICAL_LEG_MASTER_UNITS = 2.0  # Height above the original point.
-PREVIEW_ONLY = True
+DEFAULT_ANNOTATION_LEVEL = "XS_P_FINISHED_GRADE_ELEV_TX"
+DEFAULT_VERTICAL_RISE = 2.0
 MAX_STEPS = 6
 
 TEXT_TYPES = (MSElementTypes.eTEXT_ELM, MSElementTypes.eTEXT_NODE_ELM)
@@ -143,26 +143,24 @@ def add_move_with_leader(model_ref, element_id, dx, dy, box, leader_level, rise)
         raise
 
 
-def run():
-    if not ANNOTATION_LEVEL.strip():
-        raise RuntimeError("Set ANNOTATION_LEVEL to the exact DGN level name in the script.")
+def run(annotation_level, leader_level, rise_master_units, *, preview):
     model_ref = ISessionMgr.GetActiveDgnModelRef()
     if model_ref is None or model_ref.Is3d():
         raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
     model = model_ref.GetDgnModel()
     dgn_file = model.GetDgnFile()
-    if not PREVIEW_ONLY and dgn_file.IsReadOnly():
+    if not preview and dgn_file.IsReadOnly():
         raise RuntimeError("The active DGN is read-only.")
     cache = dgn_file.GetLevelCache()
-    annotation = cache.GetLevelByName(ANNOTATION_LEVEL)
-    leader = cache.GetLevelByName(LEADER_LEVEL or ANNOTATION_LEVEL)
+    annotation = cache.GetLevelByName(annotation_level)
+    leader = cache.GetLevelByName(leader_level or annotation_level)
     if not annotation.IsValid() or not leader.IsValid():
         raise RuntimeError("The annotation and leader levels must exist in the active DGN.")
 
     info = model.GetModelInfo()
     _, uor_per_master = info.StorageUnit.ConvertDistanceFrom(info.UorPerStorage, info.MasterUnit)
-    rise = VERTICAL_LEG_MASTER_UNITS * uor_per_master
-    if rise <= 0:
+    rise = rise_master_units * uor_per_master
+    if not isfinite(rise) or rise <= 0:
         raise RuntimeError("The vertical leader length must be positive.")
 
     identity = Transform()
@@ -190,7 +188,7 @@ def run():
                f"Moves planned: {len(moves)}\n"
                f"Overlapping labels without a move: {unresolved}\n"
                f"Elements skipped because their bounds or cell structure could not be read: {skipped}")
-    if PREVIEW_ONLY:
+    if preview:
         sample = ", ".join(str(move[0]) for move in moves[:10])
         if sample:
             summary += f"\nFirst planned element IDs: {sample}"
@@ -206,7 +204,90 @@ def run():
     return summary + f"\nLabels moved with leaders: {completed}"
 
 
+def show_dialog():
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    active = ISessionMgr.GetActiveDgnModelRef()
+    if active is None or active.Is3d():
+        raise RuntimeError("Open a 2D DGN model to run annotation cleanup.")
+    model = active.GetDgnModel()
+    dgn = model.GetDgnFile()
+    context = (str(dgn.GetFileName()), model.GetModelId())
+    levels = sorted({str(level.GetName()) for level in dgn.GetLevelCache()}, key=str.casefold)
+
+    dialog = tk.Tk()
+    dialog.title("Resolve Annotation Overlaps")
+    dialog.attributes("-topmost", True)
+    dialog.minsize(540, 0)
+    dialog.columnconfigure(0, weight=1)
+
+    content = ttk.Frame(dialog, padding=16)
+    content.grid(sticky="nsew")
+    content.columnconfigure(1, weight=1)
+
+    annotation = tk.StringVar(dialog, DEFAULT_ANNOTATION_LEVEL)
+    leader = tk.StringVar(dialog, "")
+    rise = tk.StringVar(dialog, str(DEFAULT_VERTICAL_RISE))
+    report = tk.StringVar(dialog, "Preview counts the changes without editing the DGN.")
+
+    ttk.Label(content, text="Annotation level").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+    annotation_box = ttk.Combobox(content, values=levels, textvariable=annotation, width=38)
+    annotation_box.grid(row=0, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Leader level").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
+    ttk.Combobox(content, values=[""] + levels, textvariable=leader).grid(row=1, column=1, sticky="ew", pady=4)
+    ttk.Label(content, text="Leave blank to use the annotation level.").grid(row=2, column=1, sticky="w")
+    ttk.Label(content, text="Vertical rise").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=8)
+    distance = ttk.Frame(content)
+    distance.grid(row=3, column=1, sticky="w", pady=8)
+    ttk.Entry(distance, textvariable=rise, width=10).pack(side="left")
+    ttk.Label(distance, text="drawing master units").pack(side="left", padx=(8, 0))
+
+    ttk.Separator(content).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 12))
+    ttk.Label(content, textvariable=report, justify="left", wraplength=480).grid(
+        row=5, column=0, columnspan=2, sticky="w", pady=(0, 12)
+    )
+    actions = ttk.Frame(content)
+    actions.grid(row=6, column=0, columnspan=2, sticky="e")
+
+    def execute(preview):
+        annotation_name, leader_name = annotation.get().strip(), leader.get().strip()
+        try:
+            height = float(rise.get().strip())
+        except ValueError:
+            height = 0
+        if not annotation_name or not isfinite(height) or height <= 0:
+            report.set("Choose an annotation level and enter a positive vertical rise.")
+            return
+        current = ISessionMgr.GetActiveDgnModelRef()
+        if current is None:
+            report.set("No active model. Close the dialog and reopen it from a 2D model.")
+            return
+        current_model = current.GetDgnModel()
+        if (str(current_model.GetDgnFile().GetFileName()), current_model.GetModelId()) != context:
+            report.set("The active model changed. Close and reopen this dialog in the target model.")
+            return
+        if not preview and not messagebox.askokcancel(
+            "Apply changes", "Move overlapping callouts and add leaders in the active model?",
+            parent=dialog,
+        ):
+            return
+        report.set("Scanning callouts…")
+        dialog.update_idletasks()
+        try:
+            report.set(run(annotation_name, leader_name, height, preview=preview))
+        except Exception as error:
+            report.set(str(error))
+
+    ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
+    ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
+    ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="left")
+    dialog.bind("<Escape>", lambda event: dialog.destroy())
+    annotation_box.focus_set()
+    dialog.mainloop()
+
+
 try:
-    MessageCenter.ShowInfoMessage("Resolve Annotation Overlaps", run(), True)
+    show_dialog()
 except Exception as error:
     MessageCenter.ShowErrorMessage("Resolve Annotation Overlaps", str(error), True)
