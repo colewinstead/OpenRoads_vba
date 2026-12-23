@@ -215,6 +215,19 @@ def find_old_leaders(model_ref, model, labels, level_ids, tolerance):
     return {key: matches[0] for key, matches in candidates.items() if len(matches) == 1}
 
 
+def set_by_level_symbology(properties):
+    # Bentley exports these UInt32 sentinels as signed Python constants.
+    properties.SetColor(COLOR_BYLEVEL & 0xFFFFFFFF)
+    properties.SetWeight(WEIGHT_BYLEVEL & 0xFFFFFFFF)
+    try:
+        properties.SetLinestyle(STYLE_BYLEVEL, None)
+    except TypeError:
+        unsigned_style = STYLE_BYLEVEL & 0xFFFFFFFF
+        if unsigned_style == STYLE_BYLEVEL:
+            raise
+        properties.SetLinestyle(unsigned_style, None)
+
+
 def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old_leader=None):
     element = EditElementHandle(element_id, model_ref)
     old_ref = element.GetElementRef()
@@ -236,10 +249,7 @@ def add_move_with_leader(model_ref, element_id, dx, box, leader_level, rise, old
         raise RuntimeError(f"Could not create leader for element {element_id}.")
     properties = ElementPropertiesSetter()
     properties.SetLevel(leader_level)
-    # The constant is exported as signed, but SetColor takes a UInt32 color ID.
-    properties.SetColor(COLOR_BYLEVEL & 0xFFFFFFFF)
-    properties.SetWeight(WEIGHT_BYLEVEL)
-    properties.SetLinestyle(STYLE_BYLEVEL, None)
+    set_by_level_symbology(properties)
     properties.Apply(leader)
     if ElementPropertiesGetter(leader).GetLevel() != leader_level:
         raise RuntimeError(f"Could not set the leader level for element {element_id}.")
