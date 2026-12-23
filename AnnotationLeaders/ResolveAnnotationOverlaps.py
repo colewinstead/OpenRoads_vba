@@ -853,6 +853,75 @@ def remove_generated_leaders(plan):
     return removed
 
 
+def annotation_removal_status(element, level_id):
+    if element.GetElementType() not in TEXT_TYPES + CELL_TYPES:
+        return None
+    try:
+        levels = set()
+        locked = ElementPropertiesGetter.GetLocked(element)
+        for part in text_parts(element):
+            levels.add(ElementPropertiesGetter(part).GetLevel())
+            locked = locked or ElementPropertiesGetter.GetLocked(part)
+    except ValueError:
+        return None
+    if level_id not in levels:
+        return None
+    if len(levels) > 1:
+        return "mixed"
+    return "locked" if locked else "remove"
+
+
+def find_annotations_to_remove(active, batch, level_name, progress):
+    model = active.GetDgnModel()
+    dgn = model.GetDgnFile()
+    if dgn.IsReadOnly():
+        raise RuntimeError("The active DGN is read-only.")
+    level = dgn.GetLevelCache().GetLevelByName(level_name)
+    if not level.IsValid():
+        raise RuntimeError("Choose an annotation level that exists in the active DGN.")
+    level_id = level.GetLevelId()
+    targets = cross_section_models(dgn) if batch else [(str(model.GetModelName()), model.GetModelId())]
+    plan = []
+    counts = Counter()
+    for i, (name, model_id) in enumerate(targets, 1):
+        progress(f"Checking {i} of {len(targets)}: {name}")
+        drawing = load_model(dgn, model_id) if batch else model
+        model_ref = drawing if batch else active
+        ids = []
+        for ref in drawing.GetGraphicElements() or ():
+            if ref.GetElementType() not in TEXT_TYPES + CELL_TYPES:
+                continue
+            element = EditElementHandle(ref, model_ref)
+            status = annotation_removal_status(element, level_id)
+            if status is not None:
+                counts[status] += 1
+                if status == "remove":
+                    ids.append(element.GetElementId())
+        if ids:
+            plan.append((model_ref, name, ids))
+    return plan, level_id, counts
+
+
+def remove_level_annotations(plan, level_id):
+    # Recheck eligibility after confirmation, before deleting any elements.
+    for model_ref, name, ids in plan:
+        for element_id in ids:
+            element = EditElementHandle(element_id, model_ref)
+            if not element.IsValid() or annotation_removal_status(element, level_id) != "remove":
+                raise RuntimeError(f"An annotation changed in {name}. Run the removal again to refresh the list.")
+
+    removed = 0
+    for model_ref, name, ids in plan:
+        for element_id in ids:
+            element = EditElementHandle(element_id, model_ref)
+            if not element.IsValid() or annotation_removal_status(element, level_id) != "remove":
+                raise RuntimeError(f"Removed {removed} annotations. An annotation changed in {name}.")
+            if element.DeleteFromModel() != 0:
+                raise RuntimeError(f"Removed {removed} annotations. ORD could not remove an annotation in {name}.")
+            removed += 1
+    return removed
+
+
 def show_dialog():
     import tkinter as tk
     from tkinter import messagebox, ttk
@@ -926,6 +995,8 @@ def show_dialog():
     )
     actions = ttk.Frame(content)
     actions.grid(row=12, column=0, columnspan=2, sticky="e")
+    cleanup_actions = ttk.Frame(content)
+    cleanup_actions.grid(row=13, column=0, columnspan=2, sticky="e", pady=(8, 0))
 
     def progress(message):
         report.set(message)
@@ -959,6 +1030,37 @@ def show_dialog():
             active_target()
             removed = remove_generated_leaders(plan)
             report.set(f"Removed {removed} generated leaders." + locked_note)
+        except Exception as error:
+            report.set(str(error))
+
+    def remove_annotations():
+        try:
+            current = active_target()
+            use_batch = batch.get()
+            level_name = annotation.get().strip()
+            plan, level_id, counts = find_annotations_to_remove(current, use_batch, level_name, progress)
+            notes = []
+            if counts["locked"]:
+                notes.append(f'{counts["locked"]} locked annotations left in place.')
+            if counts["mixed"]:
+                notes.append(f'{counts["mixed"]} cells with text on other levels left in place.')
+            suffix = " " + " ".join(notes) if notes else ""
+            if not counts["remove"]:
+                report.set(f"No removable annotations found on {level_name}." + suffix)
+                return
+            scope = "across the cross-section drawings in this DGN" if use_batch else "in the active model"
+            if not messagebox.askokcancel(
+                "Remove annotations on level",
+                f'Remove {counts["remove"]} annotations on {level_name} {scope}?'
+                "\n\nGenerated leaders are managed by the separate removal button.",
+                parent=dialog,
+            ):
+                return
+            checked = active_target()
+            if not use_batch and checked.GetDgnModel().GetModelId() != current.GetDgnModel().GetModelId():
+                raise RuntimeError("The active model changed. Run the removal again in the target model.")
+            removed = remove_level_annotations(plan, level_id)
+            report.set(f"Removed {removed} annotations on {level_name}." + suffix)
         except Exception as error:
             report.set(str(error))
 
@@ -1016,7 +1118,8 @@ def show_dialog():
 
     ttk.Button(actions, text="Preview", command=lambda: execute(True)).pack(side="left", padx=(0, 6))
     ttk.Button(actions, text="Apply", command=lambda: execute(False)).pack(side="left", padx=(0, 6))
-    ttk.Button(actions, text="Remove generated leaders", command=remove_leaders).pack(side="left", padx=(0, 6))
+    ttk.Button(cleanup_actions, text="Remove annotations on level", command=remove_annotations).pack(side="left", padx=(0, 6))
+    ttk.Button(cleanup_actions, text="Remove generated leaders", command=remove_leaders).pack(side="left")
     ttk.Button(actions, text="Close", command=close).pack(side="left")
     dialog.protocol("WM_DELETE_WINDOW", close)
     dialog.bind("<Escape>", lambda event: close())
